@@ -405,8 +405,8 @@ SETUP 恒 DATA0、数据阶段首包 DATA1、status 阶段 DATA1、wLength=0 无
 | EP0 缓冲 | 默认 512B `req_data`；类数据通常一次拷贝进 EP0 缓冲 | 默认 64B（`CFG_TUD_ENDPOINT0_BUFSIZE = CFG_TUD_ENDPOINT0_SIZE`）；类数据→EP0→DPRAM，每包最多两次拷贝，`usbd_get_ctrl_buf()` 可省一次 | TinyUSB 省约 448B RAM；CherryUSB 长控制传输拷贝更少 |
 | 0 字节 IN 的 ZLP | `zlp_flag` 在 len=0 时误置 → 双 ZLP（USB20-03） | 数据阶段完成判据 + `xferred_bytes=0` 短包 → **只发一个 ZLP** 后进 status | TinyUSB 正确，可借鉴 |
 | 控制失败 STALL | 多数路径只 STALL `EP0_IN`（方向错误，见 EP0-08/CH9-21） | 数据阶段校验失败时**同时 STALL EP0_IN 与 EP0_OUT** | TinyUSB 更稳妥，建议借鉴 |
-| rp2040 Bulk | 单缓冲 + 每包 `memcpy` | Bulk 端点 `2×round_up(MPS,64)` 双缓冲 + `EP_CTRL_DOUBLE_BUFFERED` | TinyUSB 吞吐更好，代价是 DPRAM 翻倍 |
-| 回调上下文 | 类回调直接在 DCD ISR 执行 | 默认把 `xfer_cb` 入队到 `tud_task()`，ISR 只入队（音频可用 `xfer_isr` 旁路） | TinyUSB ISR 更短、可预测；CherryUSB 延迟更低但 ISR 约束更重 |
+| rp2040 Bulk | 单缓冲 + 每包 `memcpy` | Bulk 端点 `2×round_up(MPS,64)` 双缓冲 + `EP_CTRL_DOUBLE_BUFFERED` | **仅 rp2040 端口级优化，不能推广为整体吞吐优势**；代价是 DPRAM 翻倍。DWC2 上两家都支持 DMA，实际吞吐取决于配置与回调路径（本次未实测） |
+| 回调上下文 | 类回调直接在 DCD ISR 执行 | 默认把 `xfer_cb` 入队到 `tud_task()`，ISR 只入队（音频可用 `xfer_isr` 旁路） | TinyUSB ISR 更短，但多一次任务调度延迟，吞吐/延迟取决于任务优先级；CherryUSB 延迟更低，代价是 ISR 约束更重 |
 | 动态内存 | 主机侧 `usb_osal_malloc` 分配类实例/配置描述符 | 全栈无 malloc（静态/调用者提供） | TinyUSB 内存可预测性更好 |
 | 主机 DWC2 IN 的 `XFRSIZ` | 向上取整到 MPS（符合 DWC2 硬件要求） | **用精确 `edpt->buflen`**（`hcd_dwc2.c:645-649`、`:734`） | **不是 TinyUSB 优势**：与 Intel DWC2 寄存器手册“IN 的 XFRSIZ 应为 MPS 整数倍”和 Linux `dwc2` 的写法冲突；TinyUSB 在部分 DWC2 核上可能依赖硬件容忍度。设备侧 DWC2 用精确长度是正确的（DIEPTSIZ 语义不同） |
 
@@ -418,7 +418,29 @@ SETUP 恒 DATA0、数据阶段首包 DATA1、status 阶段 DATA1、wLength=0 无
 4. **rp2040 Bulk 双缓冲**——高吞吐场景可借鉴；注意 DPRAM 预算。
 5. **不要照搬 TinyUSB 主机 DWC2 的精确 XFRSIZ**——它恰好是 CherryUSB 当前写法（向上取整）正确的地方。
 
-## 9.4 结论
+## 9.4 关于“吞吐”的更正（重要）
+
+subagent 原始报告里“TinyUSB 吞吐更好”的结论**不成立**，本轮已核对并撤回：
+
+- 该结论只基于 **rp2040 端口**的 Bulk 双缓冲，属端口级优化，不能代表 DWC2/STM32 等平台。
+- **两家 DWC2 都支持 DMA**：CherryUSB `port/dwc2/usb_dc_dwc2.c` 有 `device_dma_enable`（DIEPDMA/DOEPDMA），主机 `usb_hc_dwc2.c` 用 `HCDMA`；TinyUSB 有 `CFG_TUD_DWC2_DMA_ENABLE` / `CFG_TUH_DWC2_DMA_ENABLE` 与 `HCDMA`。DMA 能力不是差异点，默认配置与回调路径才是。
+- TinyUSB 的 **64B EP0 缓冲**（`CFG_TUD_ENDPOINT0_BUFSIZE`）与 **回调入队 `tud_task`** 会增加每包拷贝和调度延迟；CherryUSB 的 **512B EP0 缓冲 + ISR 内直接回调** 在 DWC2 上更可能有吞吐/延迟优势，与用户现场及社区反馈一致。
+- 结论：**不要为了“学 TinyUSB”而改小 EP0 缓冲或把回调搬进任务队列**；这两项是 TinyUSB 的内存/ISR 设计取舍，不是吞吐优势。
+
+## 9.5 这些做法到底符合什么规范？
+
+| TinyUSB 做法 | USB 2.0 规范 | DWC2 硬件契约 | 性能代价 | 是否建议 CherryUSB 采纳 |
+|---|---|---|---|---|
+| 64B EP0 缓冲 | 合规（EP0 事务 ≤ MPS 即可） | 无冲突 | 多一次类→EP0 拷贝；RAM 省 448B | **不建议**（吞吐优先时） |
+| 0 字节 IN 只发一个 ZLP | **合规且正确** | 无冲突 | 无 | **建议采纳**（修 USB20-03） |
+| 控制失败同时 STALL IN+OUT | **合规且更稳** | 无冲突 | 无 | **建议采纳**（修 EP0-08/CH9-21） |
+| rp2040 Bulk 双缓冲 | 合规 | 端口专用（非 DWC2） | DPRAM 翻倍，吞吐提升 | 仅在 rp2040 高吞吐场景参考 |
+| 回调入队 `tud_task` | 合规 | 无冲突 | 增加调度延迟 | 不建议为吞吐采纳；可作为降低 ISR 负载的备选 |
+| 全栈无 malloc | 合规 | 无冲突 | 无 | 可借鉴（主机侧内存可预测性） |
+| **主机 DWC2 精确 `XFRSIZ`** | USB 规范不直接约束 | **与 DWC2 手册“IN 的 XFRSIZ 应为 MPS 整数倍”冲突**（Intel 寄存器手册转述 + Linux dwc2 写法） | 依赖硅片容忍度，可能 DMA 越界/异常 | **不要采纳**；CherryUSB 的向上取整才符合硬件契约 |
+| ZLP 判据用 `CFG_TUD_ENDPOINT0_BUFSIZE` | 仅当 BUFSIZE == MPS 时合规；否则会提前结束控制传输 | 无冲突 | — | 不要采纳；用实际 `ep0_mps` |
+
+## 9.6 结论（修订）
 
 - TinyUSB 并非“全面更规范”：UVC 类请求挂起（P1）、主机 MSC 无 CSW 校验/Reset Recovery（P1）、ZLP 判据依赖 BUFSIZE（P2）都是真实缺陷；其主机 DWC2 的 XFRSIZ 写法也与硬件手册冲突。
 - CherryUSB 需要向 TinyUSB 学的集中在**控制传输的防御性写法**（双 STALL、单 ZLP）和**ISR/内存设计**（回调入队、双缓冲、无 malloc）。
