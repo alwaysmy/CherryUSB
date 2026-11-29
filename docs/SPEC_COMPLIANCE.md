@@ -76,7 +76,7 @@ if ((setup->wLength > g_usbd_core[busid].ep0_data_buf_len) &&
 | CH9-02 | `usbd_core.c:990-996` | §9.4.5 p.283 “The Remote Wakeup field … is reset to zero when the device is reset.” | 总线复位不清 `remote_wakeup_enabled`（也不清 `intf_altsetting[]`/`is_suspend`），GET_STATUS D1 残留旧值；修：reset handler 中清零 |
 | CH9-03 | `usbd_core.c:498-514` | §9.4.9 p.286 “feature that cannot be set … causes a STALL” | `bmAttributes.D5=0`（不支持远端唤醒）仍接受 SET_FEATURE(DEVICE_REMOTE_WAKEUP)；修：先查 `remote_wakeup_support`（需提前解析，目前只在取配置描述符后赋值） |
 | CH9-04 | 同上 | §9.4.9 p.286 + §9.2.7 p.275 | device 接收者收到未定义选择符（0、3…）静默 ACK；修：白名单 + `return false` |
-| CH9-05 | `usbd_core.c:508-512`、`1154-1159` | §9.4.9 p.286 “must support TEST_MODE”（HS）、“invalid test selector → request error”、“lower byte of wIndex must be zero”、“must not happen until after status stage”；§9.4.1 p.280 “Test_Mode … cannot be cleared” | ①默认编译掉 `CONFIG_USBDEV_TEST_MODE` 仍 ACK（HS 违反 MUST）；②不校验 selector 1..5 与 wIndex 低字节；③`CLEAR_FEATURE(TEST_MODE)` 会置 `test_req`（公然进入测试模式）。执行时机本身合规；修：默认 HS 打开 + 校验 + 仅 SET 分支接受 |
+| CH9-05 | `usbd_core.c:508-512`、`1154-1159` | §9.4.9 p.286 “must support TEST_MODE”（HS）、“invalid test selector → request error”、“lower byte of wIndex must be zero”、“must not happen until after status stage”；§9.4.1 p.280 “Test_Mode … cannot be cleared” | ①默认编译掉 `CONFIG_USBDEV_TEST_MODE` 仍 ACK（HS 违反 MUST）；②不校验 selector（普通设备只接受 1..4；5 = Test_Force_Enable 仅 Hub 下行口，0 与 6..3F 保留）与 wIndex 低字节；③`CLEAR_FEATURE(TEST_MODE)` 会置 `test_req`（公然进入测试模式）。执行时机本身合规；修：默认 HS 打开 + 校验 + 仅 SET 分支接受 |
 | CH9-06 | `usbd_core.c:678-722` | §9.4.5 p.283 / §9.4.1 p.280 / §9.4.9 p.287 “endpoint that does not exist → Request Error” | 端点接收者三条请求不校验端点存在性；ch32fs/ch58x 的 `USB_GET_*_CTRL(ep_idx)` 为无界指针运算（`wIndex=0x7F` → 偏移 508 字节寄存器写）。修：核心维护有效端点位图，入口拒绝不存在端点 |
 | CH9-07 | `usbd_core.c:680-699` + `port/ch32/ch32fs:170-173`、`ch58x:330-335` | §9.4.5 Figure 9-6 p.284 “If the endpoint is currently halted, then the Halt feature is set to one. Otherwise … zero.” | `uint8_t stalled;` 未初始化，端口 `usbd_ep_is_stalled()` 不写 `*stalled` 且返回值被丢弃 → D0 随机。修：`stalled=0` + 检查返回值 + 修两个端口实现 |
 | CH9-08 | `usbd_core.c:592-596`、`649-658` | §9.4.4 p.282 / §9.4.5 p.283 / §9.4.10 p.287 | 接口不存在时 GET_STATUS/GET_INTERFACE 回 0/旧值而不是 Request Error；`intf_num` 越界即 REVIEW.md CORE-02。修：入口校验接口号 |
@@ -118,9 +118,11 @@ if ((setup->wLength > g_usbd_core[busid].ep0_data_buf_len) &&
 - **代码**：`class/msc/usbh_msc.c:140-192`（数据阶段/CSW 出错直接 `goto __err_exit`，无 BOT Reset Recovery）
 - **规范**：MSC BOT 1.0 §5.3.3.1 p.16 —— “The host shall perform a Reset Recovery when Phase Error status is returned in the CSW.”；§5.3.4 p.16 —— “For Reset Recovery the host shall issue in the following order: (a) a Bulk-Only Mass Storage Reset (b) a Clear Feature HALT to the Bulk-In endpoint (c) a Clear Feature HALT to the Bulk-Out endpoint”；§6.5 p.18 —— “If the host receives a CSW which is not valid, then the host shall perform a Reset Recovery.”
 - **影响**：U 盘/读卡器在错误后进入 Phase Error，主机不做恢复 → 后续所有 SCSI 命令失败，只能重新插拔。
-- **修改**：`usbh_msc` 增加 `usbh_msc_reset_recovery()`：Bulk-Only Reset（bRequest=0xFF, wIndex=0）→ ClearFeature(HALT) Bulk-In → ClearFeature(HALT) Bulk-Out → 重新 arm CBW；在 CSW 签名/长度错误、bStatus=2、数据阶段 STALL 处调用。
+- **修改（已按 BOT 流程图拆分）**：
+- **数据阶段 STALL**：只对 STALL 的 Bulk 管道 `ClearFeature(ENDPOINT_HALT)`，然后继续尝试读 CSW（BOT §5.3.3 p.15 流程图："Attempt to read CSW from Bulk-In endpoint → Clear the STALL condition"）；不得直接 Reset Recovery，否则会打断对不支持 SCSI 命令的合法 STALL 应答。
+- **CSW 无效/签名或长度错误/bStatus=2（Phase Error）**：执行 §5.3.4 三步 Reset Recovery（Bulk-Only Reset → ClearFeature HALT Bulk-In → ClearFeature HALT Bulk-Out）→ 重新 arm CBW。
 
-### CLS-UVC-01 SET_CUR(PROBE/COMMIT) 不保存协商参数
+### CLS-UVC-01（P2，按产品裁剪）SET_CUR(PROBE/COMMIT) 不保存协商参数
 - **代码**：`class/video/usbd_video.c:561-566`、`592-597`（`memcpy` 被注释掉）
 ```c
 case VIDEO_REQUEST_SET_CUR:
@@ -128,8 +130,8 @@ case VIDEO_REQUEST_SET_CUR:
     break;
 ```
 - **规范**（知识库条款，未本地核对原文）：UVC 1.5 §4.3.1.1 —— 主机通过 SET_CUR(PROBE) 协商后以 GET_CUR 读回，设备必须保存并在 COMMIT 中使用协商值。
-- **影响**：所有走标准 probe/commit 的主机（Windows/Linux UVC）协商失败或流参数与主机预期不符；`GET_CUR` 回固件默认值，主机可能拒绝提交。
-- **修改**：恢复 `memcpy` 并在 SET_CUR 时做 wLength 校验（`== sizeof(video_probe_and_commit_controls)`），非法长度 STALL。
+- **影响（外部复审修正）**：若设备只支持单一固定格式/帧率，回固件默认值可被主机接受；只有多格式/多分辨率切换时不保存才构成真故障。
+- **修改**：先按 UVC 版本校验 `wLength`（1.0/1.1 Probe = 26 字节，1.5 = 48 字节；本栈结构体随 `USB_DEVICE_VIDEO_CLASS_VERSION_1_5` 扩展），只接受设备允许的字段并钳位 `dwMaxPayloadTransferSize` 等；非法长度 STALL。**不要直接取消注释盲拷 `sizeof(struct)`**。
 
 ### CLS-DFU-01 `dfuUPLOAD-IDLE` 漏写 `*len`，末块回送 EP0 残留数据
 - **代码**：`class/dfu/usbd_dfu.c:212-227`
@@ -189,7 +191,7 @@ if (nbytes > 0) {
     }
 }
 ```
-- **规范**：§5.5.3《Control Transfer Packet Size Constraints》pdf p.67 —— “If the host sends a data payload larger than the device expected, the device … halts the pipe.”（数据量超过设备预期时必须终止管道）
+- **规范**：§5.5.3《Control Transfer Packet Size Constraints》pdf p.67 —— “If the endpoint receives a larger-than-expected data payload from the host, it halts the pipe.”；§8.5.3 pdf p.255 —— “If during a Data stage a command pipe is sent more data or is requested to return more data than was indicated in the Setup stage …, it should return STALL.”
 - **违规链**：
   1. 控制 OUT 的 `wLength` 不是 EP0 MPS 整数倍时（如 wLength=8），核心按精确剩余长度 arm 读；
   2. EP0 硬件只认包边界、不认 `wLength`：主机发一个 64 字节 DATA 包（包本身合法，但超出 wLength）；
@@ -209,6 +211,11 @@ if (nbytes > 0) {
 }
 ```
   端口侧：EP0 OUT arm 时如硬件支持传输长度寄存器则写入剩余长度；不支持的端口（ch32hs）依赖核心钳制。
+  **注意（复核补充）**：仅“事后钳制”不能阻止第一个超长包已经写入——硬件在核心看到 `nbytes` 之前就把最多 `MPS-1` 字节写进 `req_data`。若 `wLength` 接近缓冲末尾（如 505），首包即可越过 `req_data` 边界。因此还需：
+  - 把 `req_data` 尺寸改为 `CONFIG_USBDEV_REQUEST_BUFFER_LEN + EP0_MPS`（留一个包的余量），或
+  - 端口层提供真正的传输长度限制（ch32hs 的 EP0 无长度寄存器，只能靠缓冲余量）。
+  两者至少做一项，否则只修下溢仍有一次性的越界写。
+  **外部复审后推荐**：CH32 USBHS 这类 EP0 无长度寄存器的端口，用固定 64B 对齐的 `ep0_rx_bounce` 承接 DMA，ISR 先判 `nbytes > residue`，合法后再 `memcpy` 到 `ep0_data_buf`；控制传输不追求吞吐，64B 拷贝开销可忽略。
 
 ### USB20-03 IN 请求返回 0 字节且 wLength>0 时误置 `zlp_flag`，状态阶段永不武装
 - **代码**：`core/usbd_core.c:1092-1094`（ZLP 判定）+ `1110-1158`（IN 完成处理）
@@ -276,8 +283,8 @@ SETUP 恒 DATA0、数据阶段首包 DATA1、status 阶段 DATA1、wLength=0 无
 
 | 编号 | 代码 | 问题 | 级别/修法 |
 |---|---|---|---|
-| HOST-SEC-01（原 R-02） | `core/usbh_core.c:578`、`:621`、`:804`、`:844`、`:935`、`:1074` | `bNumInterfaces` 取自设备配置描述符（uint8，最大 255），`parse_config_descriptor()` 只校验单个 `bInterfaceNumber < CONFIG_USBHOST_MAX_INTERFACES`，**不校验总数**也不核对实际描述符个数；`intf[]` 仅 `CONFIG_USBHOST_MAX_INTERFACES`（默认 8）项 → 恶意设备声明 `bNumInterfaces=255` 但只放 1 个接口描述符即可让枚举循环越界读写，`class_driver` 指针写到 `intf[]` 之外 | **P0**（按 REVIEW 判据）。修：`parse_config_descriptor()` 末尾校验 `bNumInterfaces <= CONFIG_USBHOST_MAX_INTERFACES` 且等于实际解析到的接口数；所有 `for (i < bNumInterfaces)` 循环改用已解析计数 |
-| HOST-SEC-02（原 R-01） | `port/dwc2/usb_hc_dwc2.c:506-527`（`dwc2_calculate_packet_num`）+ `:570-578` | IN 方向 `input_size = num_packets * ep_mps` **向上取整** → 控制 IN/批量 IN 的 XFRSIZ 大于 `wLength`，DWC2 最多多写 `MPS-1` 字节到调用者缓冲区（类驱动按精确长度分配的缓冲会被踩） | P1。修：IN 方向 XFRSIZ 用精确长度，PKTCNT 单独向上取整；或要求调用者缓冲按 MPS 对齐扩容 |
+| HOST-SEC-01（原 R-02） | `core/usbh_core.c:578`、`:621`、`:804`、`:844`、`:935`、`:1074` | `bNumInterfaces` 取自设备配置描述符（uint8，最大 255），`parse_config_descriptor()` 只校验单个 `bInterfaceNumber < CONFIG_USBHOST_MAX_INTERFACES`，**不校验总数**也不核对实际描述符个数；`intf[]` 仅 `CONFIG_USBHOST_MAX_INTERFACES`（默认 8）项 → 恶意设备声明 `bNumInterfaces=255` 但只放 1 个接口描述符即可让枚举循环越界读写，`class_driver` 指针写到 `intf[]` 之外 | **P0**（按 REVIEW 判据）。修：解析末尾校验 `bNumInterfaces <= CONFIG_USBHOST_MAX_INTERFACES`，并按**不同 `bInterfaceNumber` 去重计数**等于 `bNumInterfaces`（不能按接口描述符总数：alternate setting 会重复同一接口号），访问 `intf[i]` 前确认槽位已填充 |
+| HOST-SEC-02（原 R-01） | `port/dwc2/usb_hc_dwc2.c:506-527`（`dwc2_calculate_packet_num`）+ `:570-578` | IN 方向 `input_size = num_packets * ep_mps` **向上取整** → 控制 IN/批量 IN 的 XFRSIZ 大于 `wLength`，DWC2 最多多写 `MPS-1` 字节到调用者缓冲区（类驱动按精确长度分配的缓冲会被踩） | P1（Buffer DMA + 非对齐缓冲时 P0）。**修法已修正**：DWC2 要求 IN 的 XFRSIZ 为 MPS 整数倍（Intel DWC2 寄存器手册转述 + Linux dwc2 `xfer_len = num_packets * max_packet`），不能改成精确长度。改为缓冲侧：DMA IN 缓冲按 MPS 对齐，或对非对齐长度走 bounce buffer，完成后只 `memcpy(MIN(actual, caller_len))`；Slave FIFO 模式在弹出时截断 |
 
 ---
 
@@ -295,6 +302,53 @@ SETUP 恒 DATA0、数据阶段首包 DATA1、status 阶段 DATA1、wLength=0 无
 4. **P3**：按“是否影响现有产品形态”择机处理；建议至少修 CH9-18（SET_ADDRESS pending）与 CH9-20（重配清 Halt），它们会造成难排查的偶发枚举/管道问题。
 5. **USB20-07 / USB20-09** 依赖芯片硬件语义，修前必须上板确认（勿仅凭规范推断改端口）。
 
+# 七、外部复审（Gemini 4 Neon High）与采纳结论
+
+复审日期：2026-11-30。输入：条目 1–9 的代码片段 + 规范原文 + 我们的修法。结论：**Gemini 抓出我们 3 处实质错误，我们否定其 1 处误判**。
+
+## 7.1 逐条结论
+
+| 条目 | Gemini 判定 | 本次复核 | 采纳动作 |
+|---|---|---|---|
+| 1 EP0 OUT 下溢 | 真违规，P0；修法不完整：首包 DMA 在进 ISR 前已越界；引用混淆 Halt 与 Protocol STALL | **成立** | 修法改为反弹缓冲（EP0 固定 64B DMA 暂存 + 长度校验后 memcpy）或 `req_data` 留 MPS 余量 + SETUP 处强制 `wLength` 上限；规范措辞改为 §5.5.3 “halts the pipe” + §8.5.3 “should return STALL”（SHOULD） |
+| 2 ZLP 硬编码 64 | 条件性，P2（若产品全用 MPS=64 则不可达） | **成立（产品可达性）** | 栈级仍保留 P1（通用库缺陷），但标注“本产品若全系 bMaxPacketSize0=64 则不触发”。修法补：bus reset/速度确定时更新 `ep0_mps`、`ep0_mps==0` 除零保护、端口 `UEP0_MAX_LEN` 同步、EP0 TX 分包步长核查 |
+| 3 双 ZLP | 真违规，P1；但称 `next_state=IN_STATUS` 方向错误 | **部分成立：双 ZLP 成立；方向判断是误判** | 代码复核：`usbd_event_ep0_in_complete_handler` 在 `next_state==IN_STATUS` 判断**之前**先处理 `setup->wLength && DIR_IN` → 置 `OUT_STATUS` 并 arm OUT。因此只加 `ep0_data_buf_len > 0` 即可；无需改 `next_state`。与 DFU 条目 8 联动（最后一块 0 字节会命中） |
+| 4 bNumInterfaces 越界 | 真违规（内存安全），P0；合法多接口设备也能触发 | **成立** | 修法修正：校验 `bNumInterfaces <= CONFIG_USBHOST_MAX_INTERFACES` + **按不同 `bInterfaceNumber` 去重计数**（不能按接口描述符总数，alt setting 会重复）+ 访问前确认槽位已填充。P0 维持 |
+| 5 DWC2 XFRSIZ 取整 | 条件性；原修法**错误**：IN 的 XFRSIZ 必须是 MPS 整数倍，是 DWC2 硬件要求 | **成立（已查证）** | 已查 Intel Agilex 7 DWC2 寄存器手册转述与 Linux `dwc2`：IN 的 `XFRSIZ` 必须为 MPS 整数倍。**撤销“改精确长度”修法**，改为缓冲侧：MPS 对齐的 DMA 缓冲 / bounce buffer，ISR 只拷贝 `MIN(actual, caller_len)`；严重度视是否 Buffer DMA + 非对齐缓冲，P1（可达时 P0） |
+| 6 MSC 主机恢复 | 真违规，P1；但把“数据阶段 STALL”直接并入 Reset Recovery 是错的 | **成立** | 按 BOT p.15 流程图：数据阶段 STALL → 只 ClearFeature(HALT) 该管道 → 继续读 CSW；CSW 无效/Phase Error → 才做 §5.3.4 三步 Reset Recovery。修法拆分两条路径 |
+| 7 UVC SET_CUR | 条件性；固定单格式下回默认值可接受；直接取消注释 memcpy 有长度/版本风险 | **成立** | 降为 P2（按是否启用 UVC）；修法必须先校验 `wLength` 与 UVC 版本（1.0/1.1 = 26B，1.5 = 48B；本栈结构体按 `USB_DEVICE_VIDEO_CLASS_VERSION_1_5` 条件扩展），只接受设备允许的字段 |
+| 8 DFU UPLOAD | 条件性；启用回读则 P1，且与条目 3 强耦合 | **成立** | 若启用 Upload：`*len = actual_length` + 与条目 3 一起修；若禁用：对 DFU_UPLOAD 直接 STALL，不保留半实现 |
+| 9 TEST_MODE | 真违规；但 Selector 5 仅 Hub 下行口，普通设备应只接受 1..4 | **成立（已查证）** | USB 2.0 §7.1.20 p.198：“Test_Force_Enable: downstream facing hub ports (and only downstream facing hub ports)”；设备接受 1..4，5/0/6..3F → STALL；`CLEAR_FEATURE(TEST_MODE)` 必须 STALL |
+
+## 7.2 对我们两条“自我更正”的补充
+
+- **A（ClearFeature 总复位 toggle）方向正确**，但需补三个边界：EP0 不在此列（Default Control Pipe 的 Halt 非必需，粗暴复位会影响 Status 的 DATA1）；等时端点不支持 HALT，应 STALL；未配置/不存在的端点应 STALL（同 CH9-06）。
+- **B（8 字节描述符读取用 64 MPS）在 FS 成立**，但补两个盲区：LS 设备控制端点恒为 8，必须用 MPS=8；DWC2 DMA 模式下 8 字节缓冲若未按 MPS 对齐，畸形设备多发字节会直接 DMA 越界 → 与条目 5 同一缓冲契约。
+
+## 7.3 严重度调整
+
+| 条目 | 原 | 调整后 | 理由 |
+|---|---|---|---|
+| USB20-01 | P0 | **P0（维持）** | 确定性越界写；修法升级为反弹缓冲/余量 |
+| HOST-SEC-01 | P0 | **P0（维持）** | 合法多接口设备也可触发 |
+| HOST-SEC-02 | P1 | **P1（条件 P0）** | Buffer DMA + 非 MPS 对齐缓冲时等同越界写；Slave FIFO 模式可降 P2 |
+| USB20-03 | P1 | **P1（维持）** | 双 ZLP 死锁；方向误判已澄清 |
+| CH9-01 | P1 | **P1（栈级）/ P2（产品级）** | 全系 MPS=64 时不可达 |
+| CLS-MSC-01 | P1 | **P1（维持）** | 但拆分数据阶段 STALL 与 Reset Recovery |
+| CLS-UVC-01 | P1 | **P2（按产品裁剪）** | 单格式设备可回默认值；修法须版本/长度校验 |
+| CLS-DFU-01 | P1 | **P1（启用 Upload）/ 不修（禁用）** | 与 USB20-03 联动 |
+| CH9-05 | P2 | **P2（PHY 锁死风险，建议顺手修 CLEAR 分支）** | Selector 范围修正为 1..4（5 仅 Hub） |
+
+## 7.4 修复顺序（合并 Gemini 建议）
+
+1. **USB20-01**（反弹缓冲 + 长度校验 + SETUP wLength 上限）
+2. **HOST-SEC-01**（bNumInterfaces 上限 + 去重接口计数 + 槽位有效）
+3. **CLS-MSC-01**（拆分：STALL→ClearHalt→读 CSW；无效 CSW/Phase Error→Reset Recovery）
+4. **USB20-03**（ZLP 加 len>0，且与 DFU 一起验证）
+5. **HOST-SEC-02**（若 Host 使用 DWC2 Buffer DMA：MPS 对齐缓冲 / bounce buffer；否则降级）
+6. 条件项：CH9-01（若存在非 64 的 bMaxPacketSize0）、CLS-UVC-01（若启用 UVC）、CLS-DFU-01（若启用 Upload）、CH9-05 的 CLEAR 分支（零成本，建议顺手）
+
+---
 # 六、方法论备注
 
 - 本轮所有 P1/P2 均已回读代码确认行号与逻辑；规范摘句均从本地 PDF 抽取文本中逐字摘录并标注 pdf 页。

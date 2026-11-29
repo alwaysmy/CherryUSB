@@ -23,6 +23,13 @@
   广播（补丁取自 USBTMC 工程已验证实现）。
 
 ### Added
+- **SPEC_COMPLIANCE 外部复审**（Gemini 4 Neon High）：逐条对抗性复核 9 个 P0/P1。采纳并修正 3 处实质错误：
+  ① DWC2 IN 的 `XFRSIZ` 必须为 MPS 整数倍（Intel DWC2 手册转述 + Linux dwc2 佐证），撤销“改精确长度”修法，改缓冲侧对齐/bounce buffer；
+  ② MSC 主机需拆分“数据阶段 STALL → ClearHalt → 读 CSW”与“无效 CSW/Phase Error → 三步 Reset Recovery”；
+  ③ TEST_MODE 普通设备只接受 selector 1..4（5 仅 Hub 下行口），CLEAR_FEATURE 必须 STALL。
+  同时否定 Gemini 对“条目 3 next_state 方向错”的判断（代码中 `wLength && DIR_IN` 分支先于 next_state 判断，会正确 arm OUT status）；
+  EP0 OUT 下溢补“首包 DMA 已越界”的反弹缓冲方案；UVC/DFU/ZLP 按产品裁剪条件重新定级。
+
 - **`docs/SPEC_COMPLIANCE.md`**：USB-IF 规范合规台账（USB 2.0 第 5/7/8/9/11 章 + HID 1.11 / MSC BOT / CDC 1.2 / ECM 1.2 / DFU 1.1 / UAC 1.0·2.0 / USBTMC）。
   每条附条款号、原文摘句、PDF 页码、代码位置、修法与复核状态。共登记：设备框架 1 P1 + 11 P2 + 12 P3；协议/电气 2 P0/P1 + 7 P2；
   主机/Hub 8 P2（规范侧无 P1）+ 附录 2 条内存安全（SEC-HOST-01 P0、SEC-HOST-02 P1）；类规范 3 P1 + 17 P2。
