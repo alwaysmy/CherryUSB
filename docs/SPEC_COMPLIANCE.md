@@ -385,6 +385,46 @@ SETUP 恒 DATA0、数据阶段首包 DATA1、status 阶段 DATA1、wLength=0 无
 - 上板回归建议：① IN 传输中途发新 SETUP；② `wLength=500` 的 OUT 最后发 64 字节包；③ `wLength=64` 的 IN 返回 0 字节；④ OUT 数据阶段发短包（residue>0）；⑤ ClearFeature(HALT) 后连续读写。
 
 ---
+# 九、TinyUSB 对照审查（外部参照）
+
+审查基线：TinyUSB `v0.20.0-924-g2c27ec9c8`（2026-05-30，工作区干净）；旧版 0.18.0 仅用于版本差异确认。详细原始报告：`_spec_text/findings-tinyusb.md`（subagent 产出，本节的 P1 均已回读代码复核）。
+
+## 9.1 TinyUSB 侧确认问题
+
+| 编号 | 结论 | 代码/依据 |
+|---|---|---|
+| TUSB-01（P1，仅启用 UVC 时） | 对 Camera Terminal / Processing Unit 已存在实体的类请求直接返回 `VIDEO_ERROR_NONE`，**不排队数据/状态阶段**；`videod_control_xfer_cb` 把 0 当“已处理”返回 true → 控制管道无人推进，主机超时 | `src/class/video/video_device.c:1025-1032` + `1446-1464` |
+| TUSB-02（P1） | 主机 MSC 不校验 CSW 长度/签名/Tag；无 BOT Reset Recovery；数据阶段 STALL 走 `TU_ASSERT` 失败路径；Bulk-Only Reset 代码被 `#if 0` 掉 | `src/class/msc/msc_host.c:280-296`、`327-372`；违反 BOT §5.3.4 p.16、§6.3.1 p.17、§6.5 p.18 |
+| TUSB-03（P2，条件） | 控制传输的“数据阶段完成”判据用 `xferred_bytes < CFG_TUD_ENDPOINT0_BUFSIZE`，而不是实际 EP0 MPS；默认 BUFSIZE=SIZE=64 时正确，若用户把 BUFSIZE 配成 ≠ MPS，会提前判完成/多发 ZLP | `src/device/usbd.c:853`、`925-929` |
+| TUSB-18（P1 候选，待核对） | DWC2 设备 EP0 OUT 按 `GRXSTSP.BCNT` 直接写入 `xfer->buffer`，未夹紧到剩余长度；EP0 缓冲为 64B 时可吸收单包，但 `usbd_control_xfer_cb` 再按 `xferred_bytes` 拷贝到调用者缓冲时可能超出 `wLength`。需 DWC2 BCNT 语义 + 实测确认 | `src/portable/synopsys/dwc2/dcd_dwc2.c:929-942` |
+
+## 9.2 性能/设计对照
+
+| 维度 | CherryUSB | TinyUSB | 评价 |
+|---|---|---|---|
+| EP0 缓冲 | 默认 512B `req_data`；类数据通常一次拷贝进 EP0 缓冲 | 默认 64B（`CFG_TUD_ENDPOINT0_BUFSIZE = CFG_TUD_ENDPOINT0_SIZE`）；类数据→EP0→DPRAM，每包最多两次拷贝，`usbd_get_ctrl_buf()` 可省一次 | TinyUSB 省约 448B RAM；CherryUSB 长控制传输拷贝更少 |
+| 0 字节 IN 的 ZLP | `zlp_flag` 在 len=0 时误置 → 双 ZLP（USB20-03） | 数据阶段完成判据 + `xferred_bytes=0` 短包 → **只发一个 ZLP** 后进 status | TinyUSB 正确，可借鉴 |
+| 控制失败 STALL | 多数路径只 STALL `EP0_IN`（方向错误，见 EP0-08/CH9-21） | 数据阶段校验失败时**同时 STALL EP0_IN 与 EP0_OUT** | TinyUSB 更稳妥，建议借鉴 |
+| rp2040 Bulk | 单缓冲 + 每包 `memcpy` | Bulk 端点 `2×round_up(MPS,64)` 双缓冲 + `EP_CTRL_DOUBLE_BUFFERED` | TinyUSB 吞吐更好，代价是 DPRAM 翻倍 |
+| 回调上下文 | 类回调直接在 DCD ISR 执行 | 默认把 `xfer_cb` 入队到 `tud_task()`，ISR 只入队（音频可用 `xfer_isr` 旁路） | TinyUSB ISR 更短、可预测；CherryUSB 延迟更低但 ISR 约束更重 |
+| 动态内存 | 主机侧 `usb_osal_malloc` 分配类实例/配置描述符 | 全栈无 malloc（静态/调用者提供） | TinyUSB 内存可预测性更好 |
+| 主机 DWC2 IN 的 `XFRSIZ` | 向上取整到 MPS（符合 DWC2 硬件要求） | **用精确 `edpt->buflen`**（`hcd_dwc2.c:645-649`、`:734`） | **不是 TinyUSB 优势**：与 Intel DWC2 寄存器手册“IN 的 XFRSIZ 应为 MPS 整数倍”和 Linux `dwc2` 的写法冲突；TinyUSB 在部分 DWC2 核上可能依赖硬件容忍度。设备侧 DWC2 用精确长度是正确的（DIEPTSIZ 语义不同） |
+
+## 9.3 对 CherryUSB 的借鉴清单
+
+1. **控制失败同时 STALL IN/OUT**（TinyUSB `usbd.c:938-942`）——直接修复 EP0-08/CH9-21 的方向问题。
+2. **0 字节 IN 只发一个 ZLP** 的写法（TinyUSB 用短包判据，不用 `zlp_flag`）——修 USB20-03 时可参考。
+3. **类回调入队到任务上下文**（TinyUSB `tud_task`）——降低 ISR 负载的长期方向，但会改变 CherryUSB 现有延迟特性，需单独评估。
+4. **rp2040 Bulk 双缓冲**——高吞吐场景可借鉴；注意 DPRAM 预算。
+5. **不要照搬 TinyUSB 主机 DWC2 的精确 XFRSIZ**——它恰好是 CherryUSB 当前写法（向上取整）正确的地方。
+
+## 9.4 结论
+
+- TinyUSB 并非“全面更规范”：UVC 类请求挂起（P1）、主机 MSC 无 CSW 校验/Reset Recovery（P1）、ZLP 判据依赖 BUFSIZE（P2）都是真实缺陷；其主机 DWC2 的 XFRSIZ 写法也与硬件手册冲突。
+- CherryUSB 需要向 TinyUSB 学的集中在**控制传输的防御性写法**（双 STALL、单 ZLP）和**ISR/内存设计**（回调入队、双缓冲、无 malloc）。
+- 两家共有的问题：主机 MSC 恢复流程、UVC 类请求健壮性、DWC2 缓冲契约（只是表现形式不同）。
+
+---
 # 六、方法论备注
 
 - 本轮所有 P1/P2 均已回读代码确认行号与逻辑；规范摘句均从本地 PDF 抽取文本中逐字摘录并标注 pdf 页。
