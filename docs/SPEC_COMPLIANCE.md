@@ -350,6 +350,41 @@ SETUP 恒 DATA0、数据阶段首包 DATA1、status 阶段 DATA1、wLength=0 无
 6. 条件项：CH9-01（若存在非 64 的 bMaxPacketSize0）、CLS-UVC-01（若启用 UVC）、CLS-DFU-01（若启用 Upload）、CH9-05 的 CLEAR 分支（零成本，建议顺手）
 
 ---
+# 八、EP0 控制传输状态机：8 个边界分支复核
+
+> 2026-11-30 补充。对照 core/usbd_core.c 的 EP0 状态机与 ch32hs 端口逐条核对。结论：**3 条真问题、2 条误判/已满足、3 条软件已处理但依赖硬件行为需上板确认**。
+
+| 编号 | 边界分支 | 结论 | 代码证据与动作 |
+|---|---|---|---|
+| EP0-01 | Control IN 恰好满 `wLength` 且为 MPS 整数倍 | **已满足（部分）** | 条件已是 `setup->wLength > ep0_data_buf_len`，等长时不会补 ZLP；外部意见说“漏了 len < wLength”不成立。仍缺 `len > 0` 与真实 MPS（见 CH9-01/USB20-03） |
+| EP0-02 | `zlp_flag` 清除时机 | **已满足** | `usbd_core.c` in_complete 分支先 `zlp_flag = false` 再 `usbd_ep_start_write(NULL,0)`；SETUP 入口也清零。无重复 ZLP 风险；建议加回归用例 |
+| EP0-03 | 按 MPS 分包 vs 整包提交 | **已满足** | 核心把 residue 交给端口，端口每包 ≤ MPS；in_complete 用 `zlp_flag` 区分“最后一包数据”和“ZLP 本身”；依赖 EP0-01 的 MPS 修正 |
+| EP0-04 | Control OUT 主机发短包提前结束（`residue > 0`） | **真问题（P3）** | `usbd_core.c:1176-1197` 只在 `residue == 0` 时结束；`nbytes < ep_mps && residue != 0` 仍重新 arm，异常主机会让设备死等。修：视为协议错误，STALL OUT 并复位到 SETUP（合规主机最后一包短包时 residue 必为 0，不会误伤） |
+| EP0-05 | 新 SETUP 打断进行中阶段 | **软件已复位；硬件 FIFO 待确认（P2 待板测）** | SETUP 入口已重置 `ep0_data_buf/residue/len/zlp_flag/next_state`；端口 SETUP 分支置 TX/RX NAK，但**未显式 flush EP0 TX FIFO**。需上板验证“IN 传输中途发新 SETUP”后不会发出旧字节；不同 DCD 能力不同，不能只靠软件状态复位 |
+| EP0-06 | Control IN 期间主机提前发 OUT Status | **端口相关（已满足于 ch32hs，需端口契约）** | SETUP 后 `UEP0_RX_CTRL` 为 NAK，OUT status 会被 NAK 直到 in_complete 里 arm；不会提前消费。若某端口默认 ACK，会误把 early status 当数据完成 → 需在端口审计中确认 |
+| EP0-07 | OUT 回调与 IN_STATUS ZLP 顺序 | **已满足（STALL 方向除外）** | `usbd_core.c:1185-1195` 先调 `usbd_setup_request_handler`，成功后才 arm IN ZLP；失败直接 STALL。但失败时只 STALL `EP0_IN`，OUT 数据阶段的错误方向不对（见 EP0-08/CH9-21） |
+| EP0-08 | `wLength` 超出内部缓冲 | **真问题（P1）** | `usbd_core.c:1032-1038` 仅拦截 **OUT** 方向且 STALL 的是 **IN**；**IN 方向不拦截**，handler 若按 `wLength` 写 `*data`，可在 post-check 之前写爆 `req_data[512]`。修：SETUP 阶段两个方向都先校验 `wLength <= sizeof(req_data)`（并给 handler 传可用上限），超限按当前/下一阶段方向 STALL |
+
+## 8.1 STALL 方向矩阵（补充 CH9-21）
+
+| 出错位置 | 应 STALL 的方向 | 当前实现 | 结论 |
+|---|---|---|---|
+| SETUP 解析失败、无数据阶段（wLength=0） | IN（status） | IN | 正确 |
+| SETUP 解析失败、IN 数据阶段（wLength>0, IN） | IN（data） | IN | 正确 |
+| SETUP 解析失败、OUT 数据阶段（wLength>0, OUT） | OUT（data） | IN | **错误** |
+| OUT 数据收齐后 handler 失败 | OUT（data）或双向 | IN | **错误** |
+| IN 数据发送中出错 | IN（data） | IN | 正确 |
+| `wLength` 超缓冲（OUT） | OUT（data） | IN | **错误** |
+| 需要协议 stall 时（多数控制器） | 可同时置 IN+OUT，等下一 SETUP 自动清 | 仅 IN | 建议至少按阶段方向，必要时双向 |
+
+## 8.2 结论
+
+- 之前已覆盖：USB20-01（OUT 下溢）、USB20-03（0 字节 IN 双 ZLP）、CH9-21（STALL 方向）、CH9-18（SET_ADDRESS 时机）、CH9-06（端点存在性）。
+- 本轮新增确认：**EP0-04**（OUT 短包提前结束）、**EP0-08**（IN 方向 wLength 超缓冲未拦截）、**EP0-05**（新 SETUP 的硬件 FIFO flush 待板测）。
+- 误判/已满足：EP0-01 的“len < wLength 漏判”（代码已有）、EP0-02 的“先发 ZLP 后清标志”（代码已先清）、EP0-03/EP0-06/EP0-07 的顺序与 NAK 行为已满足。
+- 上板回归建议：① IN 传输中途发新 SETUP；② `wLength=500` 的 OUT 最后发 64 字节包；③ `wLength=64` 的 IN 返回 0 字节；④ OUT 数据阶段发短包（residue>0）；⑤ ClearFeature(HALT) 后连续读写。
+
+---
 # 六、方法论备注
 
 - 本轮所有 P1/P2 均已回读代码确认行号与逻辑；规范摘句均从本地 PDF 抽取文本中逐字摘录并标注 pdf 页。
