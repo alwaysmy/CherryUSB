@@ -23,6 +23,12 @@
   广播（补丁取自 USBTMC 工程已验证实现）。
 
 ### Added
+- **`docs/SPEC_COMPLIANCE.md`**：USB-IF 规范合规台账（USB 2.0 第 5/7/8/9/11 章 + HID 1.11 / MSC BOT / CDC 1.2 / ECM 1.2 / DFU 1.1 / UAC 1.0·2.0 / USBTMC）。
+  每条附条款号、原文摘句、PDF 页码、代码位置、修法与复核状态。共登记：设备框架 1 P1 + 11 P2 + 12 P3；协议/电气 2 P0/P1 + 7 P2；
+  主机/Hub 8 P2（规范侧无 P1）+ 附录 2 条内存安全（SEC-HOST-01 P0、SEC-HOST-02 P1）；类规范 3 P1 + 17 P2。
+  关键发现：EP0 OUT 超长包可致 residue 下溢无限 DMA 写、EP0 ZLP 硬编码 64 致 FS 小 MPS 枚举挂死、0 字节 IN 双 ZLP 死锁、
+  主机 `bNumInterfaces` 未限幅越界、DWC2 IN XFRSIZ 上取整越界、MSC 主机无 Reset Recovery、UVC probe/commit 不保存、DFU UPLOAD 末块脏数据。
+
 - `docs/REVIEW.md` 新增 **TODO（待修）** 一节：核对 USBTMC 工程上板实测问题清单后，
   立项 TODO-01（`.noncacheable` 孤儿段致 core 状态/DMA 缓冲不初始化不清零，含参考 LD 片段与
   三种修复方向）、TODO-02（ISR 软压栈栈深 ≥4KB 文档化）、TODO-03（HS 经三级 Hub 链 BABBLE

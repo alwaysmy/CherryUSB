@@ -35,10 +35,12 @@
 | ID | 位置 | 复核 | 说明 |
 |---|---|---|---|
 | CORE-01 | core/usbd_core.c:1351-1362 | ✅ | `CONFIG_USBDEV_EP0_THREAD` 打开时 `usbd_initialize()` 花括号不平衡 → 编译失败。上游 3d14b52 把 `while(1){}` 改为 `return` 时遗留。该功能自 3d14b52 起在上游即不可用 |
+| SEC-HOST-01 | core/usbh_core.c:578,621（及 804/844/935/1074） | ✅ | **主机枚举按设备上报的 `bNumInterfaces` 直接索引 `intf[]`**：`parse_config_descriptor` 只校验单个接口号 < CONFIG_USBHOST_MAX_INTERFACES（默认 8），不校验总数也不核对实际描述符个数；恶意设备声明 `bNumInterfaces=255` 但只给 1 个接口描述符即可越界读写 `intf[]`（`class_driver` 指针写出界）。修法：解析末尾校验总数 ≤ 上限且等于实际解析数，所有循环改用已解析计数（规范侧见 docs/SPEC_COMPLIANCE.md 附录 A） |
 | CORE-02 | core/usbd_core.c:650,655 | ✅ | GET/SET_INTERFACE 的 `intf_num=wIndex(0~255)` 无校验直接索引 `intf_altsetting[16]` → 恶意 host 越界读写 g_usbd_core 内部（含 `event_handler` 函数指针前的字段），可破坏设备状态 |
 | CORE-03 | core/usbd_core.c:837-843 | ✅ | MS OS v1 vendor request `comp_id_property[setup->wValue]`（wValue 为 host 可控 uint16，数组以 NULL 结尾）→ 越界读出野指针作为 `*data`，把任意地址内容回送给 host（信息泄露/崩溃）。应遍历数组计数并判 wValue 越界 |
 | CLS-09 | class/msc/usbd_msc.c:716-733（CBWDecode） | ✅ | CBW `bLUN` 从不校验，直接作 `scsi_blk_nbr[]/scsi_blk_size[]`（`CONFIG_USBDEV_MSC_MAX_LUN`，默认 1）下标 → host 发 bLUN≥1 的 CBW 读出相邻成员；块大小恰为 0 时除零 HardFault |
 | CLS-10 | class/msc/usbd_msc.c:551-561,584-594,619-629,648-658 | ⏳ | READ/WRITE(10/12) 的 `start_sector+nsectors`（uint32）可回绕绕过 LBA 上界检查 → 越界读返回给 host（泄露）/越界写破坏存储。改为无回绕形式 `nsectors<=blk_nbr && start_sector<=blk_nbr-nsectors` |
+| SEC-HOST-02 | port/dwc2/usb_hc_dwc2.c:506-527,570-578 | ✅ | DWC2 IN 方向 `XFRSIZ = num_packets * ep_mps` 向上取整 → 控制/批量 IN 的 XFRSIZ 大于 wLength，最多多写 MPS-1 字节到调用者缓冲区。修法：IN 用精确长度、PKTCNT 单独取整（规范侧见 docs/SPEC_COMPLIANCE.md 附录 A） |
 | CLS-11 | class/cdc/usbh_cdc_ecm.c:278-286 | ✅ | RX 判 `< 1514`，恰好 1514 字节的标准 MTU 帧被当溢出丢弃 → 静默丢包。改 `<=` |
 | CLS-12 | class/cdc/usbd_cdc_ecm.c:232-242 | ✅ | TX 仅钳制 `p->tot_len`，memcpy 循环仍拷整条 pbuf 链 → 超长帧写穿 `g_cdc_ecm_tx_buffer`。循环内按缓冲上限截断 |
 | CLS-13 | class/hub/usbh_hub.c:526-537 | ✅ | 清 change 位失败（拔线竞态常态）时 `continue` 不推进 mask/feat → `while(portchange)` 死循环，hub 线程挂死，整条总线插拔失效。失败应 break |
