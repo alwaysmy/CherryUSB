@@ -7,6 +7,18 @@
 
 ## [Unreleased]
 
+### Added
+- **`docs/FIX_PLAN.md`**：P0/P1/P2/P3 可执行清单（含"不修/按产品裁剪"项、验证要求、建议提交顺序）。
+  2026-12-07 更新：P0/P1 六项状态改为 `verify`（补丁集已产出、PC 单测通过、待板测），并补
+  "主机侧补丁无板验证"的范围说明。
+- **`docs/gemini_qa/2026-12-07-v2-dwc2-errorpath.md`**：给 Gemini 的对抗审查材料（DWC2 错误路径
+  free-then-use 缺陷的代码、实证输出、可达性论证与测试模型补强请求）。
+- **`examples/`**（仓库同级目录）：板级验证工程骨架，按平台分目录（`ch32v307-device/`、
+  `gd32f350-device/`、`stm32h750-host/`、`stm32f407-host/`、`rp2040-fault-injector/`、`common/`），
+  含 `TEST_MATRIX.md`（D-01~D-11 设备侧 / H-01~H-17 主机侧 / S-01~S-04 稳定性）。
+- **`AGENTS.md`**：新增板级验证工程布局约定与"板测发现问题先提问题→Gemini 对抗→补测试模型→回归"铁律。
+- **`docs/SPEC_COMPLIANCE.md`**：新增"补丁集状态（2026-12-07）"一节，逐条映射补丁号/PC 单测/板测状态。
+
 ### Fixed
 - **TODO-01/TODO-02（分支 `fix/todo-docs`）**：`cherryusb_config_template.h` 的
   `USB_NOCACHE_RAM_SECTION` 注释补全孤儿段风险与三选一处理指引，并把"置空宏"提为多数

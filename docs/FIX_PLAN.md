@@ -1,27 +1,36 @@
 # 待修复计划（Fix Plan）
 
-- 基线：`master` = `bd7516a`（2026-12-06）
+- 基线：`master` = `0cbf0c71`（2026-12-07）
 - 来源：`docs/REVIEW.md`（健壮性/安全台账）、`docs/SPEC_COMPLIANCE.md`（USB-IF 规范台账，含 Gemini 外部复审与 TinyUSB 对照）
-- 状态：`open` 未修 / `doing` 进行中 / `fixed` 已修（附 commit）/ `wontfix` / `verify` 待上板验证
+- 状态：`open` 未修 / `doing` 进行中 / `fixed` 已修（附 commit）/ `wontfix` / `verify` 已修待上板验证
 - 原则：先修“可被打穿 + 枚举挂死”，再修功能失效，最后边缘项；每项修复必须补测试或上板证据。
+
+## 补丁集位置（2026-12-07）
+
+P0/P1 的 6 项修复已由外部（Gemini）产出为原子补丁集，**在 `private/fix/spec-audit-v2`**：
+
+- 补丁：`patches/spec-audit-v2/0001..0006-*.patch`（含 `apply-and-tag.sh`）
+- 测试：`tests/host_spec_audit/`，**32 项主机侧 ASan/UBSan 用例**
+- 本地复核（2026-12-07）：32/32 通过；新增的 2 条 NOMEM 用例在未修复代码上**确实崩溃**（非假测试）
+- 待办：主机功能与 USB 外挂 PHY **暂不做实机验证（无板）**，故主机侧补丁只能标 `verify`
 
 ## P0（先修，安全/内存破坏）
 
 | ID | 位置 | 问题 | 修法要点 | 状态 |
 |---|---|---|---|---|
-| USB20-01 | `core/usbd_core.c:1176-1197` + ch32hs 端口 | EP0 OUT 超长包使 `residue` 下溢，可无限 DMA 写 | ① SETUP 阶段校验 `wLength <= sizeof(req_data)`；② 端口用 64B `ep0_rx_bounce` 承接 DMA；③ ISR 判 `nbytes > residue` 后 STALL **IN+OUT**；④ `req_data` 留 MPS 余量 | open |
-| SEC-HOST-01 | `core/usbh_core.c:578,621` 等 | 主机按设备上报 `bNumInterfaces` 索引 `intf[8]`，越界读写 | 校验 `<= CONFIG_USBHOST_MAX_INTERFACES`；按**不同 `bInterfaceNumber` 去重计数**；访问前确认槽位已填充；解析循环加 `bLength>=2`、alt 上限 | open |
+| USB20-01 | `core/usbd_core.c` + ch32hs 端口 | EP0 OUT 超长包使 `residue` 下溢，可无限 DMA 写 | ① SETUP 阶段校验 `wLength <= sizeof(req_data)`；② ISR 判 `nbytes > residue` 后 STALL **IN+OUT**；③ `ep0_data_buf_len` 钳位到缓冲长度 | `verify`（v2/0001，PC 单测过；待 CH32V307 + GD32F350 板测） |
+| SEC-HOST-01 | `core/usbh_core.c` | 主机按设备上报 `bNumInterfaces` 索引 `intf[8]`，越界读写 | 校验 `<= CONFIG_USBHOST_MAX_INTERFACES`；按**不同 `bInterfaceNumber` 去重计数**；访问前确认槽位已填充；解析循环加 `bLength>=2`、alt 上限 | `verify`（v2/0002，PC 单测过；**主机侧无板，暂无法实机验证**） |
 
 ## P1（功能失效/枚举死锁）
 
 | ID | 位置 | 问题 | 修法要点 | 状态 |
 |---|---|---|---|---|
-| EP0-08 | `core/usbd_core.c:1032-1038` | `wLength` 超缓冲只拦 OUT 且 STALL 方向错；IN 方向 handler 可能写爆 `req_data` | SETUP 阶段 IN/OUT 都先校验上限；按当前阶段方向 STALL | open |
-| USB20-03 | `core/usbd_core.c:1092-1094` | 0 字节 IN + wLength>0 误置 `zlp_flag` → 双 ZLP → 状态阶段死等 | ZLP 判定加 `ep0_data_buf_len > 0`；与 DFU 联动验证 | open |
-| CH9-01 | 同上 + `common/usb_def.h:35` | ZLP 判定用硬编码 64，FS 小 MPS 枚举挂死 | 核心记录 `ep0_mps`；bus reset/速度确定时更新；位运算取模；端口 `UEP0_MAX_LEN` 同步 | open |
-| CLS-MSC-01 | `class/msc/usbh_msc.c:140-192` | 主机 MSC 无 Reset Recovery | 拆分：数据阶段 STALL → ClearHalt + 读 CSW；无效 CSW/Phase Error → 三步 Reset Recovery | open |
-| HOST-SEC-02 | `port/dwc2/usb_hc_dwc2.c:506-527` | IN 的 XFRSIZ 上取整（硬件要求）会越过非对齐调用者缓冲 | **不要改 XFRSIZ**；MPS 对齐缓冲或 bounce buffer；完成时截断 `actual_length`；Cache Line 对齐 | open |
-| CLS-DFU-01 | `class/dfu/usbd_dfu.c:212-227` | UPLOAD 末块漏写 `*len`，回送 EP0 残留 | 若启用 Upload：`*len = actual_length` 且与 USB20-03 联调；若禁用：直接 STALL | open（按产品） |
+| EP0-08 | `core/usbd_core.c` | `wLength` 超缓冲只拦 OUT 且 STALL 方向错；IN 方向 handler 可能写爆 `req_data` | SETUP 阶段 IN/OUT 都先校验上限；按当前阶段方向 STALL | `verify`（v2/0001） |
+| USB20-03 | `core/usbd_core.c` | 0 字节 IN + wLength>0 误置 `zlp_flag` → 双 ZLP → 状态阶段死等 | ZLP 判定加 `residue > 0`；与 DFU 联动验证 | `verify`（v2/0001，与 0005 联调） |
+| CH9-01 | `core/usbd_core.c` + `common/usb_def.h` | ZLP 判定用硬编码 64，FS 小 MPS 枚举挂死 | 核心记录 `ep0_mps`（复位时按 `bMaxPacketSize0` 取，非法值回退 64）；位运算取模 | `verify`（v2/0001；**端口 `UEP0_MAX_LEN` 未同步**——ch32hs 写死 64，GD32 dwc2 端口跟随描述符，MPS=8 用例在 GD32 上测） |
+| CLS-MSC-01 | `class/msc/usbh_msc.c` | 主机 MSC 无 Reset Recovery；ClearFeature 后主机 toggle 不复位 | 拆分：数据阶段 STALL → ClearHalt + 读 CSW；无效 CSW/Phase Error → 三步 Reset Recovery；`clear_halt` 内复位 `urb->data_toggle=0` | `verify`（v2/0003，含 toggle FSM 单测；**主机侧无板**） |
+| HOST-SEC-02 | `port/dwc2/usb_hc_dwc2.c` | IN 的 XFRSIZ 上取整（硬件要求）会越过非对齐调用者缓冲 | **不改 XFRSIZ**；6×512B non-cacheable bounce 池 + `>512B 非 MPS 倍数` 前置拒绝；完成时 `MIN(count, caller_len)` 回拷 | `verify`（v2/0004；**主机侧无板，风险最高，暂不合入 master**） |
+| CLS-DFU-01 | `class/dfu/usbd_dfu.c` | UPLOAD 末块漏写 `*len`，回送 EP0 残留 | `*len = MIN(actual_length, req_len)`；短帧/零长尾块回 `DFU_IDLE` | `verify`（v2/0005） |
 
 ## P2（批量，按优先级）
 
@@ -53,8 +62,8 @@
 ### 类驱动
 | ID | 问题 | 状态 |
 |---|---|---|
-| CLS-MSC-02..06 | bLUN 未校验；Bulk-Only Reset 不重挂 CBW；CSW dTag/长度不校验；数据阶段 STALL 不回读 CSW | open |
-| CLS-CDC-01..04 | ACM SET_LINE_CODING 长度/下标；ECM 断开不补发速度通知；NCM 主机 RX/TX 边界 | open |
+| CLS-MSC-02..06 | bLUN 未校验；Bulk-Only Reset 不重挂 CBW；CSW dTag/长度不校验；数据阶段 STALL 不回读 CSW | 部分修（v2/0003+0006：dTag/长度校验、Reset Recovery 已做；**Bulk-Only Reset 不重挂 CBW 仍未修**） |
+| CLS-CDC-01..04 | ACM SET_LINE_CODING 长度/下标；ECM 断开不补发速度通知；NCM 主机 RX/TX 边界 | open（v2/0006 只修了 ECM 的 1514 满帧与 TX 越界） |
 | CLS-UAC-01/02 | 未实现 subtype 返回成功+未初始化数据；Clock Source RANGE 空指针 | open |
 | CLS-UVC-01..04 | SET_CUR 不保存（按产品）；GET_LEN 只回 1 字节；未实现 selector 返回成功；VC/VS 用 0/1 区分 | open（按产品） |
 
@@ -62,7 +71,7 @@
 
 | ID | 问题 | 状态 |
 |---|---|---|
-| EP0-04 | Control OUT 短包（`residue>0`）未视为协议错误，异常主机可让设备死等 | open |
+| EP0-04 | Control OUT 短包（`residue>0`）未视为协议错误，异常主机可让设备死等 | 已修（v2/0001，双 STALL）→ `verify` |
 | CH9-18 | SET_ADDRESS 在 SETUP 阶段调用端口；ch32hs 已延迟，dwc2 立即写 DAD（待板测） | verify |
 | CH9-19/20 | SET_CONFIGURATION(0) 不关端点；重配清 Halt 依赖端口（dwc2 不清） | open |
 | CH9-21 | OUT 数据阶段错误 STALL 方向错（已并入 EP0-08/方向矩阵） | open |
@@ -82,13 +91,17 @@
 
 ## 验证要求
 
-1. **主机侧单测**：优先把 EP0 状态机、`bNumInterfaces` 解析做成可在 PC 上跑的用例（参考 `tests/ch32_usbhs` 的思路），覆盖：OUT 超长、0 字节 IN、短包、SETUP 打断、wLength 超缓冲、多接口/多 alt。
-2. **上板用例**：
+1. **主机侧单测**：已完成——`tests/host_spec_audit/` 32 项（ASan/UBSan），覆盖 EP0 状态机、
+   `bNumInterfaces` 解析、MSC BOT 恢复 + toggle FSM、DWC2 bounce 快慢/拒绝/NOMEM 路径。
+   运行：`make -C tests/host_spec_audit clean test`。
+2. **上板用例**：矩阵见 `../examples/TEST_MATRIX.md`。本轮范围（无主机板）：
+   - 设备侧 D-01~D-11，平台 **CH32V307（ch32hs）+ GD32F350（dwc2）**
    - `wLength=500` 的 OUT 最后一包发 64 字节；
    - `wLength=64` 的 IN 返回 0 字节；
    - IN 传输中途发新 SETUP；
    - `ClearFeature(HALT)` 后连续读写；
-   - 三级 Hub 链枚举 + 大流量 bulk。
+   - FS MPS=8 的 ZLP 用例在 GD32 上做（ch32hs 的 EP0 MPS 写死 64）。
+   - **主机侧 H-01~H-17 推迟**（无板），`HOST-SEC-02` 尤其需要 D-Cache 平台（M7）。
 3. **回归**：每次修完更新 `docs/REVIEW.md` / `docs/SPEC_COMPLIANCE.md` 状态与 `CHANGELOG.md`，并附 commit / 测试输出。
 
 ## 建议提交顺序
