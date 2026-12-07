@@ -44,12 +44,24 @@ volatile bool ep0_rx_data_toggle;
 volatile bool ep0_tx_data_toggle;
 volatile bool epx_tx_data_toggle[USB_NUM_BIDIR_ENDPOINTS - 1];
 
+/* CH32 的 USBHS 用 DMA 搬运 EP0 数据(UEP0_DMA), 无法从 flash 直接 DMA。
+ * core 在 CONFIG_USBDEV_EP0_INDATA_NO_COPY 下会把 handler 返回的指针直接交给
+ * usbd_ep_start_write(), 跳过到 req_data 的拷贝 —— 描述符在 flash 时必然出错。 */
+#ifdef CONFIG_USBDEV_EP0_INDATA_NO_COPY
+#error "ch32hs port requires the EP0 copy path; CONFIG_USBDEV_EP0_INDATA_NO_COPY is not supported"
+#endif
+
 /* EP0 完整准备: 总线复位与 usb_dc_init 共用; 在 usbd_event_reset_handler
  * 前后各调一次(幂等), 后者恢复 usbd_ep_open 覆盖掉的 EP0 响应/翻转状态 */
 static void ch32_usbhs_ep0_prepare(void)
 {
     USBHS_DEVICE->ENDP_CONFIG = USBHS_EP0_T_EN | USBHS_EP0_R_EN;
-    USBHS_DEVICE->UEP0_MAX_LEN = USB_CTRL_EP_MPS;
+    /* 保留 usbd_ep_open() 按 bMaxPacketSize0 写入的值。usb_dc_init() 与复位前
+     * 调用时 in_ep[0].ep_mps 还是 0，回退 64；usbd_event_reset_handler() 之后
+     * 那次调用不会再把描述符声明的值覆盖回 64。HS 下恒为 64、行为不变；
+     * FS 回退且 bMaxPacketSize0 < 64 时这才是对的。 */
+    USBHS_DEVICE->UEP0_MAX_LEN =
+        g_ch32_usbhs_udc.in_ep[0].ep_mps ? g_ch32_usbhs_udc.in_ep[0].ep_mps : USB_CTRL_EP_MPS;
     USBHS_DEVICE->UEP0_DMA = (uint32_t)&g_ch32_usbhs_udc.setup;
     USBHS_DEVICE->UEP0_TX_LEN = 0;
     USBHS_DEVICE->UEP0_TX_CTRL = USBHS_EP_T_RES_NAK;
