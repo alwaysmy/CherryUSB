@@ -63,6 +63,16 @@
 2. **配置矩阵编译冒烟**：改到 `#ifdef` 分支内的代码（如 `CONFIG_USBDEV_EP0_THREAD`）
    必须显式打开该宏编译验证——上游 CI 不覆盖所有配置组合，历史上在此翻过车。
 3. 有硬件时按 `embedded-test` skill 流程做板级回归（枚举 + 数据吞吐 + 反复插拔）。
+   **板级验证工程统一放 `../examples/`，按平台分目录**（`ch32v307-device/`、
+   `stm32h750-host/`、`stm32f407-host/`、`rp2040-fault-injector/`），
+   用例矩阵见 `../examples/TEST_MATRIX.md`。
+
+   **板测发现问题时的铁律：先提问题，不要直接改代码。**流程：
+   ① 在 `docs/REVIEW.md` 登记（编号 `BOARD-xx`，含平台/复现步骤/日志/抓包/预期 vs 实际）；
+   ② 把问题交 Gemini 对抗审查，要求它反驳并指出"现有测试模型为什么没抓到"；
+   ③ 按结论补 `tests/host_spec_audit/` 用例，并确认新用例在未修复代码上**先失败**；
+   ④ 修复后再回归（新用例 + 原有用例 + 该平台板测）。
+   理由：避免把环境问题误判成库 bug，也避免修出只有单测通过、真机仍错的状态。
 4. **栈深**：ch32hs 的 `USB_CH32_USBHS_IRQ_SW_STACK`（USBHS pri=0 软件压栈）变体下，
    ISR 寄存器保存与中断内调用链（类驱动/SCPI 级）全走 C 栈，实测 2KB 不足、**≥4KB 安全**
    （USBTMC 工程板上验证，TODO-02）。
