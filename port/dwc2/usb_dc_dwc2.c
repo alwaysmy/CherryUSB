@@ -45,6 +45,26 @@ static inline bool dwc2_is_gd32_no_hwcfg(uint8_t busid)
     return (g_dwc2_udc[busid].hw_params.snpsid == 0U);
 }
 
+static inline uint32_t dwc2_irq_lock(void)
+{
+#if defined(__arm__) || defined(__ARM_ARCH)
+    uint32_t primask;
+    __asm volatile("mrs %0, primask\n\tcpsid i" : "=r"(primask) :: "memory");
+    return primask;
+#else
+    return 0U;
+#endif
+}
+
+static inline void dwc2_irq_unlock(uint32_t flags)
+{
+#if defined(__arm__) || defined(__ARM_ARCH)
+    __asm volatile("msr primask, %0" :: "r"(flags) : "memory");
+#else
+    (void)flags;
+#endif
+}
+
 static inline int dwc2_reset(uint8_t busid)
 {
     volatile uint32_t count = 0U;
@@ -304,7 +324,7 @@ static uint8_t dwc2_get_devspeed(uint8_t busid)
 
 static void dwc2_ep0_start_read_setup(uint8_t busid, uint8_t *psetup)
 {
-    USB_OTG_OUTEP(0U)->DOEPTSIZ = (1U * 8U) | (1U << 19) | (1U << 29);
+    USB_OTG_OUTEP(0U)->DOEPTSIZ = (8U * 3U) | (1U << 19) | (3U << 29);
 
     if (g_dwc2_udc[busid].user_params.device_dma_enable) {
         usb_dcache_invalidate((uintptr_t)&g_dwc2_udc[busid].setup, USB_ALIGN_UP(8, CONFIG_USB_ALIGN_SIZE));
@@ -471,8 +491,8 @@ static inline uint32_t dwc2_get_outep_intstatus(uint8_t busid, uint8_t epnum)
     uint32_t tmpreg;
 
     tmpreg = USB_OTG_OUTEP((uint32_t)epnum)->DOEPINT;
+    tmpreg &= USB_OTG_DEV->DOEPMSK;
     USB_OTG_OUTEP((uint32_t)epnum)->DOEPINT = tmpreg;
-    tmpreg = tmpreg & USB_OTG_DEV->DOEPMSK;
 
     return tmpreg;
 }
@@ -492,8 +512,8 @@ static inline uint32_t dwc2_get_inep_intstatus(uint8_t busid, uint8_t epnum)
     msk |= ((emp >> (epnum & 0x0F)) & 0x1U) << 7;
 
     tmpreg = USB_OTG_INEP((uint32_t)epnum)->DIEPINT;
+    tmpreg &= msk;
     USB_OTG_INEP((uint32_t)epnum)->DIEPINT = tmpreg;
-    tmpreg = tmpreg & msk;
 
     return tmpreg;
 }
@@ -610,6 +630,14 @@ int usb_dc_init(uint8_t busid)
         } else {
             USB_OTG_DEV->DCFG |= USB_OTG_SPEED_HIGH_IN_FULL;
         }
+    }
+
+    /* Clear stale OTG and per-endpoint interrupt flags across warm reset */
+    USB_OTG_GLB->GOTGINT = 0xFFFFFFFFU;
+    USB_OTG_DEV->DAINT = 0xFFFFFFFFU;
+    for (uint8_t i = 0U; i < 16U; i++) {
+        USB_OTG_INEP(i)->DIEPINT = 0xFFU;
+        USB_OTG_OUTEP(i)->DOEPINT = 0xFFU;
     }
 
     /* Clear all pending Device Interrupts */
@@ -1012,6 +1040,164 @@ int usbd_ep_start_write(uint8_t busid, const uint8_t ep, const uint8_t *data, ui
     return 0;
 }
 
+static void dwc2_out_ep_enable(uint8_t busid, uint8_t ep_idx)
+{
+    /* Clear any stale EPDIS bit and write CNAK|EPENA in a single word write. */
+    uint32_t epctl = USB_OTG_OUTEP(ep_idx)->DOEPCTL;
+    epctl &= ~USB_OTG_DOEPCTL_EPDIS;
+    epctl |= (USB_OTG_DOEPCTL_CNAK | USB_OTG_DOEPCTL_EPENA);
+    USB_OTG_OUTEP(ep_idx)->DOEPCTL = epctl;
+}
+
+/* Optional millisecond tick for silent-complete recovery (applications may provide strong g_ms_tick) */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) volatile uint32_t g_ms_tick;
+#else
+volatile uint32_t g_ms_tick;
+#endif
+volatile uint32_t g_in_recov;
+volatile uint32_t g_out_recov;
+volatile uint32_t g_in_underrun;
+volatile uint32_t g_out_discard_bytes;
+
+#ifndef DWC2_IN_RECOVER_MS
+#define DWC2_IN_RECOVER_MS 20U
+#endif
+#ifndef DWC2_OUT_RECOVER_MS
+#define DWC2_OUT_RECOVER_MS 20U
+#endif
+
+static uint8_t  s_in_stuck_active[CONFIG_USBDEV_MAX_BUS][CONFIG_USBDEV_EP_NUM];
+static uint32_t s_in_stuck_since[CONFIG_USBDEV_MAX_BUS][CONFIG_USBDEV_EP_NUM];
+static uint8_t  s_out_stuck_active[CONFIG_USBDEV_MAX_BUS][CONFIG_USBDEV_EP_NUM];
+static uint32_t s_out_stuck_since[CONFIG_USBDEV_MAX_BUS][CONFIG_USBDEV_EP_NUM];
+
+static uint8_t dwc2_recover_ep_limit(uint8_t busid)
+{
+    uint8_t lim = (uint8_t)(g_dwc2_udc[busid].hw_params.num_dev_ep + 1U);
+    if (lim > (uint8_t)CONFIG_USBDEV_EP_NUM) {
+        lim = (uint8_t)CONFIG_USBDEV_EP_NUM;
+    }
+    if (lim > 16U) {
+        lim = 16U;
+    }
+    return lim;
+}
+
+void usbd_dwc2_in_recover(uint8_t busid)
+{
+    uint8_t ep_lim = dwc2_recover_ep_limit(busid);
+    uint32_t now = g_ms_tick;
+
+    for (uint8_t e = 1U; e < ep_lim; e++) {
+        uint32_t xl = g_dwc2_udc[busid].in_ep[e].xfer_len;
+        if (xl == 0U) {
+            s_in_stuck_active[busid][e] = 0U;
+            continue;
+        }
+        uint32_t ctl = USB_OTG_INEP(e)->DIEPCTL;
+        uint32_t tsiz = USB_OTG_INEP(e)->DIEPTSIZ;
+        uint32_t ints = USB_OTG_INEP(e)->DIEPINT;
+        if ((ints & USB_OTG_DIEPINT_XFRC) != 0U) {
+            s_in_stuck_active[busid][e] = 0U;
+            continue;
+        }
+        if ((ctl & USB_OTG_DIEPCTL_EPENA) && ((tsiz & USB_OTG_DIEPTSIZ_PKTCNT) != 0U)) {
+            s_in_stuck_active[busid][e] = 0U;
+            continue;
+        }
+        if (!s_in_stuck_active[busid][e]) {
+            s_in_stuck_active[busid][e] = 1U;
+            s_in_stuck_since[busid][e] = now;
+            continue;
+        }
+        if ((uint32_t)(now - s_in_stuck_since[busid][e]) < DWC2_IN_RECOVER_MS) {
+            continue;
+        }
+        s_in_stuck_active[busid][e] = 0U;
+
+        uint32_t flags = dwc2_irq_lock();
+        xl = g_dwc2_udc[busid].in_ep[e].xfer_len;
+        ctl = USB_OTG_INEP(e)->DIEPCTL;
+        tsiz = USB_OTG_INEP(e)->DIEPTSIZ;
+        ints = USB_OTG_INEP(e)->DIEPINT;
+        uint32_t actual = 0U;
+        uint8_t do_cb = 0U;
+        if (xl != 0U && !(ints & USB_OTG_DIEPINT_XFRC) &&
+            !((ctl & USB_OTG_DIEPCTL_EPENA) && ((tsiz & USB_OTG_DIEPTSIZ_PKTCNT) != 0U))) {
+            uint32_t xf = tsiz & USB_OTG_DIEPTSIZ_XFRSIZ;
+            actual = (xl > xf) ? (xl - xf) : 0U;
+            g_dwc2_udc[busid].in_ep[e].actual_xfer_len = actual;
+            g_dwc2_udc[busid].in_ep[e].xfer_len = 0U;
+            USB_OTG_DEV->DIEPEMPMSK &= ~(1UL << (e & 0x0FU));
+            g_in_recov++;
+            do_cb = 1U;
+        }
+        dwc2_irq_unlock(flags);
+        if (do_cb) {
+            usbd_event_ep_in_complete_handler(busid, (uint8_t)(e | 0x80U), actual);
+        }
+    }
+}
+
+void usbd_dwc2_out_recover(uint8_t busid)
+{
+    uint8_t ep_lim = dwc2_recover_ep_limit(busid);
+    uint32_t now = g_ms_tick;
+
+    for (uint8_t e = 1U; e < ep_lim; e++) {
+        uint32_t xl = g_dwc2_udc[busid].out_ep[e].xfer_len;
+        if (xl == 0U) {
+            s_out_stuck_active[busid][e] = 0U;
+            continue;
+        }
+        uint32_t ctl = USB_OTG_OUTEP(e)->DOEPCTL;
+        uint32_t tsiz = USB_OTG_OUTEP(e)->DOEPTSIZ;
+        uint32_t ints = USB_OTG_OUTEP(e)->DOEPINT;
+        uint32_t gsts = USB_OTG_GLB->GINTSTS;
+        if ((ctl & USB_OTG_DOEPCTL_EPENA) ||
+            ((tsiz & USB_OTG_DOEPTSIZ_PKTCNT) != 0U) ||
+            ((ints & USB_OTG_DOEPINT_XFRC) != 0U) ||
+            ((gsts & USB_OTG_GINTSTS_RXFLVL) != 0U)) {
+            s_out_stuck_active[busid][e] = 0U;
+            continue;
+        }
+        if (!s_out_stuck_active[busid][e]) {
+            s_out_stuck_active[busid][e] = 1U;
+            s_out_stuck_since[busid][e] = now;
+            continue;
+        }
+        if ((uint32_t)(now - s_out_stuck_since[busid][e]) < DWC2_OUT_RECOVER_MS) {
+            continue;
+        }
+        s_out_stuck_active[busid][e] = 0U;
+
+        uint32_t flags = dwc2_irq_lock();
+        xl = g_dwc2_udc[busid].out_ep[e].xfer_len;
+        ctl = USB_OTG_OUTEP(e)->DOEPCTL;
+        tsiz = USB_OTG_OUTEP(e)->DOEPTSIZ;
+        ints = USB_OTG_OUTEP(e)->DOEPINT;
+        gsts = USB_OTG_GLB->GINTSTS;
+        uint32_t actual = 0U;
+        uint8_t do_cb = 0U;
+        if (xl != 0U && !(ctl & USB_OTG_DOEPCTL_EPENA) &&
+            ((tsiz & USB_OTG_DOEPTSIZ_PKTCNT) == 0U) &&
+            !(ints & USB_OTG_DOEPINT_XFRC) &&
+            !(gsts & USB_OTG_GINTSTS_RXFLVL)) {
+            uint32_t xf = tsiz & USB_OTG_DOEPTSIZ_XFRSIZ;
+            actual = (xl > xf) ? (xl - xf) : 0U;
+            g_dwc2_udc[busid].out_ep[e].actual_xfer_len = actual;
+            g_dwc2_udc[busid].out_ep[e].xfer_len = 0U;
+            g_out_recov++;
+            do_cb = 1U;
+        }
+        dwc2_irq_unlock(flags);
+        if (do_cb) {
+            usbd_event_ep_out_complete_handler(busid, e, actual);
+        }
+    }
+}
+
 int usbd_ep_start_read(uint8_t busid, const uint8_t ep, uint8_t *data, uint32_t data_len)
 {
     uint8_t ep_idx = USB_EP_GET_IDX(ep);
@@ -1031,16 +1217,18 @@ int usbd_ep_start_read(uint8_t busid, const uint8_t ep, uint8_t *data, uint32_t 
         return -2;
     }
 
+    if (g_dwc2_udc[busid].out_ep[ep_idx].ep_mps == 0U) {
+        return -3;
+    }
+
     g_dwc2_udc[busid].out_ep[ep_idx].xfer_buf = (uint8_t *)data;
     g_dwc2_udc[busid].out_ep[ep_idx].xfer_len = data_len;
     g_dwc2_udc[busid].out_ep[ep_idx].actual_xfer_len = 0;
 
-    USB_OTG_OUTEP(ep_idx)->DOEPTSIZ &= ~(USB_OTG_DOEPTSIZ_PKTCNT);
-    USB_OTG_OUTEP(ep_idx)->DOEPTSIZ &= ~(USB_OTG_DOEPTSIZ_XFRSIZ);
     if (data_len == 0) {
-        USB_OTG_OUTEP(ep_idx)->DOEPTSIZ |= (USB_OTG_DOEPTSIZ_PKTCNT & (1 << 19));
-        USB_OTG_OUTEP(ep_idx)->DOEPTSIZ |= (USB_OTG_DOEPTSIZ_XFRSIZ & g_dwc2_udc[busid].out_ep[ep_idx].ep_mps);
-        USB_OTG_OUTEP(ep_idx)->DOEPCTL |= (USB_OTG_DOEPCTL_CNAK | USB_OTG_DOEPCTL_EPENA);
+        USB_OTG_OUTEP(ep_idx)->DOEPTSIZ = (USB_OTG_DOEPTSIZ_PKTCNT & (1U << 19)) |
+                                          (USB_OTG_DOEPTSIZ_XFRSIZ & g_dwc2_udc[busid].out_ep[ep_idx].ep_mps);
+        dwc2_out_ep_enable(busid, ep_idx);
         return 0;
     }
 
@@ -1049,8 +1237,8 @@ int usbd_ep_start_read(uint8_t busid, const uint8_t ep, uint8_t *data, uint32_t 
             data_len = g_dwc2_udc[busid].out_ep[ep_idx].ep_mps;
         }
         g_dwc2_udc[busid].out_ep[ep_idx].xfer_len = data_len;
-        USB_OTG_OUTEP(ep_idx)->DOEPTSIZ |= (USB_OTG_DOEPTSIZ_PKTCNT & (1U << 19));
-        USB_OTG_OUTEP(ep_idx)->DOEPTSIZ |= (USB_OTG_DOEPTSIZ_XFRSIZ & data_len);
+        USB_OTG_OUTEP(ep_idx)->DOEPTSIZ = (USB_OTG_DOEPTSIZ_PKTCNT & (1U << 19)) |
+                                          (USB_OTG_DOEPTSIZ_XFRSIZ & data_len);
     } else {
         pktcnt = (uint16_t)((data_len + g_dwc2_udc[busid].out_ep[ep_idx].ep_mps - 1U) / g_dwc2_udc[busid].out_ep[ep_idx].ep_mps);
 
@@ -1059,9 +1247,10 @@ int usbd_ep_start_read(uint8_t busid, const uint8_t ep, uint8_t *data, uint32_t 
         }
 
         data_len = pktcnt * g_dwc2_udc[busid].out_ep[ep_idx].ep_mps;
+        g_dwc2_udc[busid].out_ep[ep_idx].xfer_len = data_len;
 
-        USB_OTG_OUTEP(ep_idx)->DOEPTSIZ |= (USB_OTG_DOEPTSIZ_PKTCNT & (pktcnt << 19));
-        USB_OTG_OUTEP(ep_idx)->DOEPTSIZ |= (USB_OTG_DOEPTSIZ_XFRSIZ & data_len);
+        USB_OTG_OUTEP(ep_idx)->DOEPTSIZ = (USB_OTG_DOEPTSIZ_PKTCNT & (pktcnt << 19)) |
+                                          (USB_OTG_DOEPTSIZ_XFRSIZ & data_len);
     }
 
     if (g_dwc2_udc[busid].user_params.device_dma_enable) {
@@ -1077,7 +1266,7 @@ int usbd_ep_start_read(uint8_t busid, const uint8_t ep, uint8_t *data, uint32_t 
             USB_OTG_OUTEP(ep_idx)->DOEPCTL |= USB_OTG_DOEPCTL_SD0PID_SEVNFRM;
         }
     }
-    USB_OTG_OUTEP(ep_idx)->DOEPCTL |= (USB_OTG_DOEPCTL_CNAK | USB_OTG_DOEPCTL_EPENA);
+    dwc2_out_ep_enable(busid, ep_idx);
     return 0;
 }
 
@@ -1085,6 +1274,11 @@ void USBD_IRQHandler(uint8_t busid)
 {
     uint32_t gint_status, temp, ep_idx, ep_intr, epint, read_count;
     gint_status = dwc2_get_glb_intstatus(busid);
+
+    /* Clear ESUSP even when unmasked in GINTMSK; pending ESUSP can block EPENA writes */
+    if (USB_OTG_GLB->GINTSTS & USB_OTG_GINTSTS_ESUSP) {
+        USB_OTG_GLB->GINTSTS = USB_OTG_GINTSTS_ESUSP;
+    }
 
     (void)read_count;
 
@@ -1102,13 +1296,31 @@ void USBD_IRQHandler(uint8_t busid)
                 temp = USB_OTG_GLB->GRXSTSP;
                 ep_idx = temp & USB_OTG_GRXSTSP_EPNUM;
 
-                if (((temp & USB_OTG_GRXSTSP_PKTSTS) >> USB_OTG_GRXSTSP_PKTSTS_Pos) == STS_DATA_UPDT) {
+                uint32_t pktsts = (temp & USB_OTG_GRXSTSP_PKTSTS) >> USB_OTG_GRXSTSP_PKTSTS_Pos;
+                if (pktsts == STS_DATA_UPDT) {
                     read_count = (temp & USB_OTG_GRXSTSP_BCNT) >> 4;
-                    if (read_count != 0) {
-                        dwc2_ep_read(busid, g_dwc2_udc[busid].out_ep[ep_idx].xfer_buf, read_count);
-                        g_dwc2_udc[busid].out_ep[ep_idx].xfer_buf += read_count;
+                    if (read_count != 0 && ep_idx < 16U) {
+                        uint32_t xl = g_dwc2_udc[busid].out_ep[ep_idx].xfer_len;
+                        uint32_t ax = g_dwc2_udc[busid].out_ep[ep_idx].actual_xfer_len;
+                        uint32_t room = (xl > ax && g_dwc2_udc[busid].out_ep[ep_idx].xfer_buf != NULL) ? (xl - ax) : 0U;
+                        uint32_t n = (read_count <= room) ? read_count : room;
+                        if (n != 0U) {
+                            dwc2_ep_read(busid, g_dwc2_udc[busid].out_ep[ep_idx].xfer_buf, (uint16_t)n);
+                            g_dwc2_udc[busid].out_ep[ep_idx].xfer_buf += n;
+                        }
+                        if (n < read_count) {
+                            uint32_t total_words = (read_count + 3U) >> 2;
+                            uint32_t read_words = (n + 3U) >> 2;
+                            g_out_discard_bytes += (read_count - n);
+                            for (uint32_t w = read_words; w < total_words; w++) {
+                                (void)USB_OTG_FIFO(0U);
+                            }
+                        }
+                        if (ep_idx != 0U) {
+                            g_dwc2_udc[busid].out_ep[ep_idx].actual_xfer_len += n;
+                        }
                     }
-                } else if (((temp & USB_OTG_GRXSTSP_PKTSTS) >> USB_OTG_GRXSTSP_PKTSTS_Pos) == STS_SETUP_UPDT) {
+                } else if (pktsts == STS_SETUP_UPDT) {
                     read_count = (temp & USB_OTG_GRXSTSP_BCNT) >> 4;
                     dwc2_ep_read(busid, (uint8_t *)&g_dwc2_udc[busid].setup, read_count);
                 } else {
@@ -1150,12 +1362,15 @@ void USBD_IRQHandler(uint8_t busid)
                                 dwc2_ep0_start_read_setup(busid, (uint8_t *)&g_dwc2_udc[busid].setup);
                             }
                         } else {
-                            g_dwc2_udc[busid].out_ep[ep_idx].actual_xfer_len = g_dwc2_udc[busid].out_ep[ep_idx].xfer_len - ((USB_OTG_OUTEP(ep_idx)->DOEPTSIZ) & USB_OTG_DOEPTSIZ_XFRSIZ);
+                            uint32_t xl = g_dwc2_udc[busid].out_ep[ep_idx].xfer_len;
+                            uint32_t xf = (USB_OTG_OUTEP(ep_idx)->DOEPTSIZ) & USB_OTG_DOEPTSIZ_XFRSIZ;
+                            uint32_t actual = (xl > xf) ? (xl - xf) : 0U;
+                            g_dwc2_udc[busid].out_ep[ep_idx].actual_xfer_len = actual;
                             g_dwc2_udc[busid].out_ep[ep_idx].xfer_len = 0;
                             if (g_dwc2_udc[busid].user_params.device_dma_enable) {
-                                usb_dcache_invalidate((uintptr_t)g_dwc2_udc[busid].out_ep[ep_idx].xfer_buf, USB_ALIGN_UP(g_dwc2_udc[busid].out_ep[ep_idx].actual_xfer_len, CONFIG_USB_ALIGN_SIZE));
+                                usb_dcache_invalidate((uintptr_t)g_dwc2_udc[busid].out_ep[ep_idx].xfer_buf, USB_ALIGN_UP(actual, CONFIG_USB_ALIGN_SIZE));
                             }
-                            usbd_event_ep_out_complete_handler(busid, ep_idx, g_dwc2_udc[busid].out_ep[ep_idx].actual_xfer_len);
+                            usbd_event_ep_out_complete_handler(busid, ep_idx, actual);
                         }
                     }
                     // clang-format off
@@ -1190,12 +1405,19 @@ process_setup:
                                 dwc2_ep0_start_read_setup(busid, (uint8_t *)&g_dwc2_udc[busid].setup);
                             }
                         } else {
-                            g_dwc2_udc[busid].in_ep[ep_idx].actual_xfer_len = g_dwc2_udc[busid].in_ep[ep_idx].xfer_len - ((USB_OTG_INEP(ep_idx)->DIEPTSIZ) & USB_OTG_DIEPTSIZ_XFRSIZ);
+                            uint32_t xl = g_dwc2_udc[busid].in_ep[ep_idx].xfer_len;
+                            uint32_t xf = (USB_OTG_INEP(ep_idx)->DIEPTSIZ) & USB_OTG_DIEPTSIZ_XFRSIZ;
+                            uint32_t actual = (xl > xf) ? (xl - xf) : 0U;
+                            g_dwc2_udc[busid].in_ep[ep_idx].actual_xfer_len = actual;
                             g_dwc2_udc[busid].in_ep[ep_idx].xfer_len = 0;
-                            usbd_event_ep_in_complete_handler(busid, ep_idx | 0x80, g_dwc2_udc[busid].in_ep[ep_idx].actual_xfer_len);
+                            usbd_event_ep_in_complete_handler(busid, ep_idx | 0x80, actual);
                         }
                     }
                     if (!g_dwc2_udc[busid].user_params.device_dma_enable) {
+                        if ((epint & USB_OTG_DIEPINT_ITTXFE) == USB_OTG_DIEPINT_ITTXFE) {
+                            g_in_underrun++;
+                            dwc2_tx_fifo_empty_procecss(busid, ep_idx);
+                        }
                         if ((epint & USB_OTG_DIEPINT_TXFE) == USB_OTG_DIEPINT_TXFE) {
                             dwc2_tx_fifo_empty_procecss(busid, ep_idx);
                         }
@@ -1234,15 +1456,28 @@ process_setup:
                 USB_OTG_OUTEP(i)->DOEPINT = 0xFBFFU;
             }
 
-            USB_OTG_DEV->DAINTMSK |= 0x10001U;
+            USB_OTG_DEV->DAINTMSK = 0x10001U;
 
             USB_OTG_DEV->DOEPMSK = USB_OTG_DOEPMSK_STUPM |
                                    USB_OTG_DOEPMSK_XFRCM;
 
-            USB_OTG_DEV->DIEPMSK = USB_OTG_DIEPMSK_XFRCM;
+            USB_OTG_DEV->DIEPMSK = USB_OTG_DIEPMSK_XFRCM | USB_OTG_DIEPINT_ITTXFE;
 
-            memset(g_dwc2_udc[busid].in_ep, 0, sizeof(struct dwc2_ep_state) * 16);
-            memset(g_dwc2_udc[busid].out_ep, 0, sizeof(struct dwc2_ep_state) * 16);
+            /* Clear transfer state only; preserve ep_mps/ep_type across USB reset */
+            for (uint8_t i = 0U; i < 16U; i++) {
+                g_dwc2_udc[busid].in_ep[i].xfer_buf = NULL;
+                g_dwc2_udc[busid].in_ep[i].xfer_len = 0U;
+                g_dwc2_udc[busid].in_ep[i].actual_xfer_len = 0U;
+                g_dwc2_udc[busid].in_ep[i].ep_stalled = 0U;
+                g_dwc2_udc[busid].out_ep[i].xfer_buf = NULL;
+                g_dwc2_udc[busid].out_ep[i].xfer_len = 0U;
+                g_dwc2_udc[busid].out_ep[i].actual_xfer_len = 0U;
+                g_dwc2_udc[busid].out_ep[i].ep_stalled = 0U;
+            }
+            memset(s_in_stuck_active[busid], 0, sizeof(s_in_stuck_active[busid]));
+            memset(s_in_stuck_since[busid], 0, sizeof(s_in_stuck_since[busid]));
+            memset(s_out_stuck_active[busid], 0, sizeof(s_out_stuck_active[busid]));
+            memset(s_out_stuck_since[busid], 0, sizeof(s_out_stuck_since[busid]));
             usbd_event_reset_handler(busid);
         }
         if (gint_status & USB_OTG_GINTSTS_ENUMDNE) {
