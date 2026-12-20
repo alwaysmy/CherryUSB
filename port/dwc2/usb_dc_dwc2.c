@@ -36,6 +36,15 @@ USB_NOCACHE_RAM_SECTION struct dwc2_udc {
     struct dwc2_ep_state out_ep[16]; /*!< OUT endpoint parameters */
 } g_dwc2_udc[CONFIG_USBDEV_MAX_BUS];
 
+static inline bool dwc2_is_gd32_no_hwcfg(uint8_t busid)
+{
+    /* GD32 USBFS DWC2 does not implement GSNPSID (reads 0) or GHWCFG1..4.
+     * Real Synopsys DWC2 cores (STM32F4/F7/H7, AT32, ESP32-S2/S3, etc.)
+     * always report a 0x4F54xxxx ("OT") release ID, so checking == 0U avoids
+     * misclassifying older real cores such as STM32F4 OTG_FS (0x4F54293A). */
+    return (g_dwc2_udc[busid].hw_params.snpsid == 0U);
+}
+
 static inline int dwc2_reset(uint8_t busid)
 {
     volatile uint32_t count = 0U;
@@ -51,7 +60,7 @@ static inline int dwc2_reset(uint8_t busid)
     count = 0U;
     USB_OTG_GLB->GRSTCTL |= USB_OTG_GRSTCTL_CSRST;
 
-    if (g_dwc2_udc[busid].hw_params.snpsid < 0x4F54420AU) {
+    if (dwc2_is_gd32_no_hwcfg(busid)) {
         do {
             if (++count > 200000U) {
                 USB_LOG_ERR("DWC2 reset timeout\r\n");
@@ -154,6 +163,13 @@ static inline int dwc2_flush_rxfifo(uint8_t busid)
         }
     } while ((USB_OTG_GLB->GRSTCTL & USB_OTG_GRSTCTL_RXFFLSH) == USB_OTG_GRSTCTL_RXFFLSH);
 
+    if (dwc2_is_gd32_no_hwcfg(busid)) {
+        /* GD32 USBFS requires >=3 PHY clocks (~3 us) after FIFO flush before access */
+        for (volatile uint32_t d = 0U; d < 200U; d++) {
+            __asm volatile("nop");
+        }
+    }
+
     return 0;
 }
 
@@ -176,6 +192,12 @@ static inline int dwc2_flush_txfifo(uint8_t busid, uint32_t num)
             return -1;
         }
     } while ((USB_OTG_GLB->GRSTCTL & USB_OTG_GRSTCTL_TXFFLSH) == USB_OTG_GRSTCTL_TXFFLSH);
+
+    if (dwc2_is_gd32_no_hwcfg(busid)) {
+        for (volatile uint32_t d = 0U; d < 200U; d++) {
+            __asm volatile("nop");
+        }
+    }
 
     return 0;
 }
@@ -219,7 +241,7 @@ static void dwc2_set_turnaroundtime(uint8_t busid, uint32_t hclk, uint8_t speed)
         } else /* if(hclk >= 32000000) */
         {
             /* hclk Clock Range between 32-200 MHz */
-            UsbTrd = 0x6U;
+            UsbTrd = dwc2_is_gd32_no_hwcfg(busid) ? 0x5U : 0x6U;
         }
     } else if (speed == USB_OTG_SPEED_HIGH) {
         UsbTrd = USBD_HS_TRDT_VALUE;
@@ -531,6 +553,10 @@ int usb_dc_init(uint8_t busid)
 
     /* This is vendor register */
     USB_OTG_GLB->GCCFG = g_dwc2_udc[busid].user_params.device_gccfg;
+    if (dwc2_is_gd32_no_hwcfg(busid)) {
+        /* GD32 official USBFS library waits 20 ms for PHY power-up before soft reset */
+        usbd_dwc2_delay_ms(20);
+    }
 
     ret = dwc2_core_init(busid);
 
@@ -542,7 +568,7 @@ int usb_dc_init(uint8_t busid)
     /* [vendor-patch GD32] "上电 FIFO 值"自检只对真 DWC2 有意义（GD 的 DIEPTXF
      * 上电值为随机小值，如 DIEPTXF1=8 字），GD 跳过该自检，由后续
      * dwc2_set_txfifo 直接写入正确配置 */
-    if (g_dwc2_udc[busid].hw_params.snpsid >= 0x4F54420AU) {
+    if (!dwc2_is_gd32_no_hwcfg(busid)) {
         for (uint8_t i = 0; i < (g_dwc2_udc[busid].hw_params.num_dev_ep + 1); i++) {
             uint16_t reset_txfifo_size;
             if (i == 0) {
@@ -561,7 +587,9 @@ int usb_dc_init(uint8_t busid)
         USB_OTG_GLB->GOTGCTL |= USB_OTG_GOTGCTL_BVALOVAL;
     }
 
-    USB_OTG_GLB->GUSBCFG |= USB_OTG_GUSBCFG_TOCAL;
+    if (!dwc2_is_gd32_no_hwcfg(busid)) {
+        USB_OTG_GLB->GUSBCFG |= USB_OTG_GUSBCFG_TOCAL;
+    }
 
     for (uint8_t i = 0U; i < 15U; i++) {
         USB_OTG_GLB->DIEPTXF[i] = 0U;
@@ -634,6 +662,9 @@ int usb_dc_init(uint8_t busid)
 
     USB_OTG_GLB->GAHBCFG |= USB_OTG_GAHBCFG_GINT;
     USB_OTG_DEV->DCTL &= ~USB_OTG_DCTL_SDIS;
+    if (dwc2_is_gd32_no_hwcfg(busid)) {
+        usbd_dwc2_delay_ms(3);
+    }
 
     return ret;
 }
