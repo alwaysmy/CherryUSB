@@ -25,6 +25,10 @@
   无 D-cache 目标（STM32F1/F4、GD32、CH32、AT32 等）的**首选**（附风险不对称说明；
   置空 / 并入 .data 的已验证 LD 片段 / non_init 语义）；AGENTS.md 验证手段补 ISR 软压栈
   栈深 ≥4KB 要求。
+- **port/dwc2（PORT-GD01 / PORT-DWC2-02，分支 `gd32-dwc2`，2026-12-20 更新）**：
+  - **GD32 专属（`dwc2_is_gd32_no_hwcfg` 严格限定 `snpsid == 0U`，避免误伤 STM32F4 OTG_FS `0x4F54293A` 等旧版真 DWC2 核）**：补齐 GCCFG 20 ms PHY 稳定延时、SDIS 3 ms 连接延时、RX/TX FIFO flush 后 3 PHY 时钟延时、FS `TRDT=0x5`、跳过 `GUSBCFG.TOCAL` 改写；提供可移植 `port/dwc2/usb_glue_gd.c`（320w FIFO 预算 RX=128/TX0=64/TX1=112/TX3=16，`__attribute__((weak)) dwc2_get_user_params`）。
+  - **通用 DWC2 加固**：`DOEPINT`/`DIEPINT` 改为按使能位清除；初始化清 `GOTGINT`/`DAINT`/逐端点中断；ISR 清未使能的 `ESUSP`（防屏蔽 `EPENA`）；`RXFLVL` 单次弹出 + 越界防护与 `g_out_discard_bytes` 精确字排空；`DIEPINT.ITTXFE` TX FIFO 下溢恢复（`g_in_underrun`）；EP0 `STUPCNT=3`；`USBRST` 保留 `ep_mps`/`ep_type` 并重置 `DAINTMSK=0x10001U`；`usbd_ep_start_read` 整字写 `DOEPTSIZ` + `dwc2_out_ep_enable` 清残留 `EPDIS`；提供基于 `g_ms_tick`（weak）的 `usbd_dwc2_in_recover`/`usbd_dwc2_out_recover`。
+  - **GD32F350G8 实板验收**：30 分钟严格 1 写 1 读边界混测 `2,198,622 / 2,198,622` 零丢包（`0.354 MB/s`，全部恢复/异常计数为 0）；250 µs 微秒空闲版 120 s `150,978 / 150,978` 零丢包（`0.364 MB/s`，`THRU_1024=0.405 MB/s`），并证实 GD32F350 单端口 1.25 KB FIFO SRAM 存在硬件级并发 IN/OUT 冲突（应用层需采用半双工突发隔离）。
 - **port/dwc2（PORT-GD01，分支 `gd32-dwc2`）**：GD 系列 DWC2 不实现 GSNPSID/GHWCFG1-4
   自描述寄存器（实测 GD32F350 恒读 GSNPSID=0 / GHWCFG2=0x40 / GHWCFG3=0x7ff），即 README
   "无法读取 DWC2 配置信息，暂不支持 GD 系列"的原因。`dwc2_get_hwparams()` 得 num_dev_ep=0：
