@@ -372,8 +372,9 @@ void USBD_IRQHandler(uint8_t busid)
     }
 
     if (intflag & USBHS_TRANSFER_FLAG) {
-        ep_idx = (USBHS_DEVICE->INT_ST) & MASK_UIS_ENDP;
-        token = (((USBHS_DEVICE->INT_ST) & MASK_UIS_TOKEN) >> 4) & 0x03;
+        uint8_t int_st = USBHS_DEVICE->INT_ST;
+        ep_idx = int_st & MASK_UIS_ENDP;
+        token = ((int_st & MASK_UIS_TOKEN) >> 4) & 0x03;
 
         if (token == PID_IN) {
             USB_SET_TX_CTRL(ep_idx, (USB_GET_TX_CTRL(ep_idx) & ~(USBHS_EP_T_RES_MASK | USBHS_EP_T_TOG_MASK)) | USBHS_EP_T_RES_NAK | USBHS_EP_T_TOG_0);
@@ -436,11 +437,12 @@ void USBD_IRQHandler(uint8_t busid)
                     usbd_event_ep_in_complete_handler(0, ep_idx | 0x80, g_ch32_usbhs_udc.in_ep[ep_idx].actual_xfer_len);
                 }
             }
-        } else if ((token == PID_OUT) && (USBHS_DEVICE->INT_ST & USBHS_DEV_UIS_TOG_OK)) {
+        } else if ((token == PID_OUT) && (int_st & USBHS_DEV_UIS_TOG_OK)) {
             /* Duplicate OUT PIDs must not consume or disarm the pending read. */
+            uint16_t rx_len = USBHS_DEVICE->RX_LEN;
             USB_SET_RX_CTRL(ep_idx, (USB_GET_RX_CTRL(ep_idx) & ~USBHS_EP_R_RES_MASK) | USBHS_EP_R_RES_NAK);
             if (ep_idx == 0x00) {
-                read_count = USBHS_DEVICE->RX_LEN;
+                read_count = MIN((uint32_t)rx_len, g_ch32_usbhs_udc.out_ep[ep_idx].xfer_len);
 
                 g_ch32_usbhs_udc.out_ep[ep_idx].actual_xfer_len += read_count;
                 g_ch32_usbhs_udc.out_ep[ep_idx].xfer_len -= read_count;
@@ -460,7 +462,7 @@ void USBD_IRQHandler(uint8_t busid)
                     USBHS_DEVICE->UEP0_RX_CTRL = USBHS_EP_R_RES_ACK;
                 }
             } else {
-                read_count = USBHS_DEVICE->RX_LEN;
+                read_count = MIN((uint32_t)rx_len, g_ch32_usbhs_udc.out_ep[ep_idx].xfer_len);
 
                 g_ch32_usbhs_udc.out_ep[ep_idx].xfer_buf += read_count;
                 g_ch32_usbhs_udc.out_ep[ep_idx].actual_xfer_len += read_count;
